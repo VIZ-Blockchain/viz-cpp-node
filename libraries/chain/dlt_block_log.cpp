@@ -474,28 +474,36 @@ namespace graphene { namespace chain {
 
         // Build temporary files with only the retained blocks
         {
-            detail::dlt_block_log_impl temp;
-            temp.block_path = temp_block_path;
-            temp.index_path = temp_index_path;
-
-            // Remove any stale temp files
             boost::filesystem::remove_all(temp_block_path);
             boost::filesystem::remove_all(temp_index_path);
 
-            temp.open_block_mapped_file();
-            temp.open_index_mapped_file();
+            // The complete suffix is known here. Stream both files sequentially
+            // instead of resizing and remapping them for each appended block.
+            std::ofstream blocks, index;
+            blocks.exceptions(std::ios::badbit | std::ios::failbit);
+            index.exceptions(std::ios::badbit | std::ios::failbit);
+            blocks.open(temp_block_path, std::ios::binary | std::ios::trunc);
+            index.open(temp_index_path, std::ios::binary | std::ios::trunc);
 
-            for (uint32_t n = new_start; n <= head_num; ++n) {
-                uint64_t pos = my->get_block_pos(n);
-                if (pos == dlt_block_log::npos) continue;
-
-                signed_block blk;
-                my->read_block(pos, blk);
-                auto data = fc::raw::pack(blk);
-                temp.append(blk, data);
+            const uint64_t first = new_start;
+            index.write(reinterpret_cast<const char*>(&first), sizeof(first));
+            uint64_t offset = 0;
+            for (uint64_t n = first; n <= head_num; ++n) {
+                const auto pos = my->get_block_pos(static_cast<uint32_t>(n));
+                FC_ASSERT(pos != dlt_block_log::npos);
+                signed_block block;
+                my->read_block(pos, block);
+                FC_ASSERT(block.block_num() == n);
+                const auto packed = fc::raw::pack(block);
+                blocks.write(packed.data(), packed.size());
+                blocks.write(reinterpret_cast<const char*>(&offset), sizeof(offset));
+                index.write(reinterpret_cast<const char*>(&offset), sizeof(offset));
+                offset += packed.size() + sizeof(offset);
             }
 
-            temp.close();
+            // Report deferred write errors before replacing either live file.
+            blocks.close();
+            index.close();
         }
 
         // Close originals

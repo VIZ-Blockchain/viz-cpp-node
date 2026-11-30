@@ -15,3 +15,7 @@ target_include_directories(chain_block_header_unpack_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../../libraries/protocol/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../libraries/chain/include")
 add_test(NAME chain_block_header_unpack COMMAND chain_block_header_unpack_tests)
+
+add_executable(chain_dlt_block_log_truncate_tests dlt_block_log_truncate_test.cpp)
+target_link_libraries(chain_dlt_block_log_truncate_tests PRIVATE graphene_chain Boost::unit_test_framework)
+add_test(NAME chain_dlt_block_log_truncate COMMAND chain_dlt_block_log_truncate_tests)
