@@ -2,6 +2,7 @@
 #include <boost/program_options/value_semantic.hpp>
 #include <graphene/plugins/prediction_market_api/prediction_market_api.hpp>
 #include <graphene/plugins/prediction_market_api/meta_parse.hpp>
+#include <graphene/plugins/prediction_market_api/meta_backfill.hpp>
 #include <graphene/plugins/prediction_market_api/kline_object.hpp>
 #include <graphene/chain/index.hpp>
 #include <graphene/chain/chain_objects.hpp>
@@ -474,20 +475,32 @@ namespace graphene { namespace plugins { namespace prediction_market_api {
         // one-shot pass scans the whole DLT log and re-ingests meta for any market still missing it.
         // Runs from on_block() (a safe chainbase write context, like pruning), budgeted across blocks.
         //
-        // op→market mapping is by a STRONG IDENTITY KEY (creator+url+both expirations+outcome count),
-        // all consensus fields the evaluator copies verbatim from the op into the market. This can never
-        // mis-assign: a key mismatch just leaves that market empty (no wrong title), unlike a positional
-        // scheme. Duplicate keys (identical re-created markets) are matched in id order via a small list.
+        // Transactions see the parent block's time. Use the canonical create order at that
+        // time only if the whole ID interval is accounted for. A missing header, an indirect
+        // create or gaps at either boundary must never shift an operation onto another ID.
         bool     mb_done_    = false;
         bool     mb_started_ = false;
-        uint32_t mb_next_    = 0;   // next DLT block number to scan
-        uint32_t mb_end_     = 0;   // head block of the DLT log at scan start
-        std::map<std::string, std::vector<pm_market_id_type>> mb_index_; // identity key → candidate market ids (asc)
+        uint32_t mb_next_    = 0;
+        uint32_t mb_end_     = 0;
+        std::map<uint32_t, market_id_span> mb_spans_;
+        fc::optional<std::pair<time_point_sec, block_id_type>> mb_parent_;
 
-        static std::string mb_key(const std::string& creator, const std::string& url,
-                                  uint32_t bexp, uint32_t rexp, uint32_t ocount) {
-            return creator + '\x1f' + url + '\x1f' + std::to_string(bexp) + '\x1f'
-                 + std::to_string(rexp) + '\x1f' + std::to_string(ocount);
+        bool restore_create(int64_t id, time_point_sec created,
+                            const protocol::pm_create_market_operation& op) {
+            auto& db = database_;
+            const auto mid = pm_market_id_type(id);
+            const auto* m = db.find<pm_market_object>(mid);
+            if (!m || m->created_time != created || m->creator != op.creator ||
+                m->market_type != op.market_type || m->outcome_count != op.outcomes.size() ||
+                to_string(m->url) != op.url || m->betting_expiration != op.betting_expiration ||
+                m->result_expiration != op.result_expiration) return false;
+            const auto& meta = db.get_index<pm_market_meta_index>().indices().get<by_meta_market>();
+            if (meta.find(mid) != meta.end()) return false;
+            const auto& outcomes = db.get_index<pm_outcome_index>().indices().get<by_market_outcome>();
+            const auto row = outcomes.lower_bound(boost::make_tuple(mid, uint8_t(0)));
+            if (!backfill_outcomes_match(mid, op.outcomes, row, outcomes.end())) return false;
+            create_meta_for(mid, m->result_expiration, op);
+            return true;
         }
 
         void run_meta_backfill() {
@@ -498,45 +511,42 @@ namespace graphene { namespace plugins { namespace prediction_market_api {
                 mb_started_ = true;
                 const uint32_t s = dlt.start_block_num(), h = dlt.head_block_num();
                 if (s == 0 || h == 0 || h < s) { mb_done_ = true; return; } // no DLT log → nothing to do
-                const auto& midx = db.get_index<pm_market_index>().indices().get<by_id>();
-                const auto& meta_by_market = db.get_index<pm_market_meta_index>().indices().get<by_meta_market>();
-                uint64_t missing = 0;
-                for (auto it = midx.begin(); it != midx.end(); ++it) {
-                    if (meta_by_market.find(it->id) != meta_by_market.end()) continue; // already has meta
-                    mb_index_[mb_key(std::string(it->creator), to_string(it->url),
-                                     it->betting_expiration.sec_since_epoch(),
-                                     it->result_expiration.sec_since_epoch(),
-                                     (uint32_t)it->outcome_count)].push_back(it->id);
-                    ++missing;
-                }
-                mb_next_ = s; mb_end_ = h;
-                if (missing == 0 || mb_index_.empty()) { mb_done_ = true; mb_index_.clear(); return; } // nothing to recover (normal restart)
-                wlog("pm meta backfill: scanning DLT blocks ${s}..${h} for ${n} markets missing meta",
-                     ("s", s)("h", h)("n", missing));
+                const auto& markets = db.get_index<pm_market_index>();
+                const auto& midx = markets.indices().get<by_id>();
+                const auto& meta = db.get_index<pm_market_meta_index>().indices().get<by_meta_market>();
+                mb_spans_ = missing_market_spans(midx.begin(), midx.end(), markets.next_id()._id,
+                    [&](const pm_market_object& m) { return meta.find(m.id) == meta.end(); });
+                mb_next_ = s;
+                mb_end_ = std::min(h, db.head_block_num());
+                if (mb_spans_.empty()) { mb_done_ = true; return; }
+                wlog("pm meta backfill: scanning DLT blocks ${s}..${h} for ${n} creation times",
+                     ("s", mb_next_)("h", mb_end_)("n", mb_spans_.size()));
             }
             uint32_t budget = 500; // DLT block reads per block-apply (bounded to avoid stalls)
             uint64_t recovered = 0;
-            while (mb_next_ <= mb_end_ && budget > 0) {
+            while (mb_next_ <= mb_end_ && !mb_spans_.empty() && budget > 0) {
                 const uint32_t bn = mb_next_++; --budget;
                 auto blk = dlt.read_block_by_num(bn);
+                // Carry the verified parent across budget boundaries, never across a missing block.
+                const auto parent = mb_parent_;
+                mb_parent_.reset();
                 if (!blk) continue;
+                if (mb_spans_.count(blk->timestamp.sec_since_epoch()))
+                    mb_parent_ = std::make_pair(blk->timestamp, blk->id());
+                if (!parent || parent->second != blk->previous) continue;
+                const auto span = mb_spans_.find(parent->first.sec_since_epoch());
+                if (span == mb_spans_.end()) continue;
+                std::vector<const protocol::pm_create_market_operation*> creates;
                 for (const auto& trx : blk->transactions)
-                    for (const auto& opv : trx.operations) {
-                        const auto* op = opv.visit(create_market_visitor{});
-                        if (!op) continue;
-                        auto kit = mb_index_.find(mb_key(std::string(op->creator), op->url,
-                                     op->betting_expiration.sec_since_epoch(),
-                                     op->result_expiration.sec_since_epoch(),
-                                     (uint32_t)op->outcomes.size()));
-                        if (kit == mb_index_.end() || kit->second.empty()) continue;
-                        const pm_market_id_type mid = kit->second.front();
-                        kit->second.erase(kit->second.begin());
-                        create_meta_for(mid, op->result_expiration, *op);
-                        ++recovered;
-                    }
+                    for (const auto& opv : trx.operations)
+                        if (const auto* op = opv.visit(create_market_visitor{})) creates.push_back(op);
+                span->second.visit_creates(creates, [&](int64_t id, const auto* op) {
+                    if (restore_create(id, parent->first, *op)) ++recovered;
+                });
+                mb_spans_.erase(span);
             }
             if (recovered) wlog("pm meta backfill: recovered ${n} markets (up to block ${b})", ("n", recovered)("b", mb_next_ - 1));
-            if (mb_next_ > mb_end_) { mb_done_ = true; mb_index_.clear(); wlog("pm meta backfill: complete"); }
+            if (mb_next_ > mb_end_ || mb_spans_.empty()) { mb_done_ = true; mb_spans_.clear(); wlog("pm meta backfill: complete"); }
         }
 
         // A plugin observer must never throw out of the apply path — swallow everything.
