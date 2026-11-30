@@ -7093,7 +7093,8 @@ namespace graphene { namespace chain {
                         if((1 + dpo.last_irreversible_block_num) == current.block_num){
                             size_t count=0;
                             for (size_t j = 0; j< CHAIN_MAX_VALIDATORS; j++) {
-                                if(current.current_shuffled_validators_validations[j] == true){//already validated
+                                if (current.current_shuffled_validators[j] != account_name_type() &&
+                                    current.current_shuffled_validators_validations[j]) {
                                     count++;
                                 }
                             }
@@ -7300,7 +7301,8 @@ namespace graphene { namespace chain {
                                         find = true;
                                         find_obj=*itr;
                                     }
-                                    if(o.current_shuffled_validators_validations[j] == true){//already validated
+                                    if (o.current_shuffled_validators[j] != account_name_type() &&
+                                        o.current_shuffled_validators_validations[j]) {
                                         count++;
                                     }
                                 }
@@ -9068,18 +9070,13 @@ namespace graphene { namespace chain {
                 o.block_num = block_num;
                 o.block_id = block_id_type(block_id);
                 const validator_schedule_object &wso = get_validator_schedule_object();
-                size_t validator_index=0;
-                size_t i = 0;
-                for (; i < wso.num_scheduled_validators; i+=CHAIN_BLOCK_VALIDATOR_REPEAT) {
-                    if(validator_account != wso.current_shuffled_validators[i]){
-                        o.current_shuffled_validators[validator_index] = account_name_type(wso.current_shuffled_validators[i]);
-                        o.current_shuffled_validators_validations[validator_index] = false;
-                        validator_index++;
+                // The producer is omitted. Unused slots retain an empty name and a false flag.
+                size_t slot = 0;
+                for (size_t i = 0; i < wso.num_scheduled_validators; i += CHAIN_BLOCK_VALIDATOR_REPEAT) {
+                    const auto& name = wso.current_shuffled_validators[i];
+                    if (name != validator_account) {
+                        o.current_shuffled_validators[slot++] = name;
                     }
-                }
-                for (; i < CHAIN_MAX_VALIDATORS; i+=CHAIN_BLOCK_VALIDATOR_REPEAT) {
-                    o.current_shuffled_validators[i] = account_name_type();
-                    o.current_shuffled_validators_validations[i] = false;
                 }
             });
         }

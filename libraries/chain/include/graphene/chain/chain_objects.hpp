@@ -187,7 +187,7 @@ namespace graphene {
             uint32_t block_num = 0;
             block_id_type block_id;
             fc::array<account_name_type, CHAIN_MAX_VALIDATORS> current_shuffled_validators;
-            fc::array<bool, CHAIN_MAX_VALIDATORS> current_shuffled_validators_validations;
+            fc::array<bool, CHAIN_MAX_VALIDATORS> current_shuffled_validators_validations{};
         };
         typedef multi_index_container <
             validator_confirmation_object,
