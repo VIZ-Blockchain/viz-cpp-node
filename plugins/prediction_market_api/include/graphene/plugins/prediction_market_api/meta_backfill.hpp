@@ -45,6 +45,15 @@ namespace graphene { namespace plugins { namespace prediction_market_api {
         return spans;
     }
 
+    // Resolution and no-contest change result_expiration. Only use immutable fields here.
+    template<typename Market, typename Operation, typename Time>
+    bool backfill_market_matches(const Market& m, const Operation& op, Time created) {
+        return m.created_time == created && m.creator == op.creator &&
+               m.market_type == op.market_type && m.outcome_count == op.outcomes.size() &&
+               m.betting_expiration == op.betting_expiration &&
+               std::equal(m.url.begin(), m.url.end(), op.url.begin(), op.url.end());
+    }
+
     template<typename MarketId, typename Labels, typename Iterator>
     bool backfill_outcomes_match(MarketId mid, const Labels& labels, Iterator row, Iterator end) {
         for (std::size_t i = 0; i < labels.size(); ++i, ++row) {

@@ -490,16 +490,13 @@ namespace graphene { namespace plugins { namespace prediction_market_api {
             auto& db = database_;
             const auto mid = pm_market_id_type(id);
             const auto* m = db.find<pm_market_object>(mid);
-            if (!m || m->created_time != created || m->creator != op.creator ||
-                m->market_type != op.market_type || m->outcome_count != op.outcomes.size() ||
-                to_string(m->url) != op.url || m->betting_expiration != op.betting_expiration ||
-                m->result_expiration != op.result_expiration) return false;
+            if (!m || !backfill_market_matches(*m, op, created)) return false;
             const auto& meta = db.get_index<pm_market_meta_index>().indices().get<by_meta_market>();
             if (meta.find(mid) != meta.end()) return false;
             const auto& outcomes = db.get_index<pm_outcome_index>().indices().get<by_market_outcome>();
             const auto row = outcomes.lower_bound(boost::make_tuple(mid, uint8_t(0)));
             if (!backfill_outcomes_match(mid, op.outcomes, row, outcomes.end())) return false;
-            create_meta_for(mid, m->result_expiration, op);
+            create_meta_for(mid, op.result_expiration, op);
             return true;
         }
 

@@ -1,6 +1,7 @@
 #include <boost/test/unit_test.hpp>
 #include <graphene/plugins/prediction_market_api/meta_backfill.hpp>
 
+#include <string>
 #include <vector>
 
 using namespace graphene::plugins::prediction_market_api;
@@ -68,4 +69,22 @@ BOOST_AUTO_TEST_CASE(meta_backfill_requires_each_ordered_outcome) {
     const std::vector<std::string> reversed{"Two","One"}, prefix{"One","T"};
     BOOST_CHECK(!backfill_outcomes_match(10, reversed, rows.begin(), rows.end()));
     BOOST_CHECK(!backfill_outcomes_match(10, prefix, rows.begin(), rows.end()));
+}
+
+BOOST_AUTO_TEST_CASE(meta_backfill_recovers_metadata_after_result_announcement) {
+    struct market_record {
+        unsigned created_time, market_type, outcome_count, betting_expiration, result_expiration;
+        std::string creator, url;
+    };
+    struct create_record {
+        unsigned market_type, betting_expiration, result_expiration;
+        std::string creator, url;
+        std::vector<std::string> outcomes;
+    };
+    market_record m{10, 0, 2, 20, 25, "creator", "market"};
+    create_record op{0, 20, 30, "creator", "market", {"A","B"}};
+    BOOST_CHECK(backfill_market_matches(m, op, 10u));
+    BOOST_CHECK(!backfill_market_matches(m, op, 11u));
+    op.url = "mark";
+    BOOST_CHECK(!backfill_market_matches(m, op, 10u));
 }
