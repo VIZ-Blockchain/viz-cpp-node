@@ -45,7 +45,7 @@ add_test(NAME pm_leverage COMMAND pm_leverage_tests)
 
 # HF14 prediction-market metadata parsing — pure helpers of the prediction_market_api plugin
 # (JSON metadata extraction + CSV jurisdiction membership).
-add_executable(pm_meta_parse_tests meta_parse_test.cpp)
+add_executable(pm_meta_parse_tests meta_parse_test.cpp meta_backfill_test.cpp)
 
 target_link_libraries(pm_meta_parse_tests
     PRIVATE fc
