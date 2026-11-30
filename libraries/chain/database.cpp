@@ -30,6 +30,7 @@
 #include <graphene/protocol/block_vote.hpp>
 
 #include <fc/bitutil.hpp>
+#include <fc/scoped_exit.hpp>
 #include <fc/smart_ref_impl.hpp>
 
 #include <fc/container/deque.hpp>
@@ -6556,6 +6557,10 @@ namespace graphene { namespace chain {
         void database::_apply_transaction(const signed_transaction &trx, uint32_t skip, const agent_proofs* proofs) {
             apply_depth_guard depth_guard;
             try {
+                // Block-level notifications must also see an empty ID after a rejected transaction.
+                const auto clear_trx_id = fc::make_scoped_exit([this] {
+                    _current_trx_id = transaction_id_type();
+                });
                 _current_trx_id = trx.id();
                 _current_virtual_op = 0;
 
@@ -6616,8 +6621,6 @@ namespace graphene { namespace chain {
                         ++_current_op_in_trx;
                     } FC_CAPTURE_AND_RETHROW((op));
                 }
-                _current_trx_id = transaction_id_type();
-
             } FC_CAPTURE_AND_RETHROW((trx))
         }
 
