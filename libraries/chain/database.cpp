@@ -7091,13 +7091,7 @@ namespace graphene { namespace chain {
                         const auto& current = *itr;
                         itr++;
                         if((1 + dpo.last_irreversible_block_num) == current.block_num){
-                            size_t count=0;
-                            for (size_t j = 0; j< CHAIN_MAX_VALIDATORS; j++) {
-                                if (current.current_shuffled_validators[j] != account_name_type() &&
-                                    current.current_shuffled_validators_validations[j]) {
-                                    count++;
-                                }
-                            }
+                            const auto count = current.count_confirmations();
                             if(count >= (size_t(wso.num_scheduled_validators) * CHAIN_IRREVERSIBLE_THRESHOLD / CHAIN_100_PERCENT)){
                                 modify(dpo, [&](dynamic_global_property_object &_dpo) {
                                     _dpo.last_irreversible_block_num = current.block_num;
@@ -7301,11 +7295,8 @@ namespace graphene { namespace chain {
                                         find = true;
                                         find_obj=*itr;
                                     }
-                                    if (o.current_shuffled_validators[j] != account_name_type() &&
-                                        o.current_shuffled_validators_validations[j]) {
-                                        count++;
-                                    }
                                 }
+                                count = o.count_confirmations();
                             });
                             break;
                         }
