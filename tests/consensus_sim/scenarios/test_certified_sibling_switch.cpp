@@ -228,12 +228,15 @@ BOOST_AUTO_TEST_CASE(switches_head_to_certified_sibling) {
     BOOST_REQUIRE_MESSAGE(db.head_block_id() == x.id(), "PREMISE: head must still be the QC-less sibling");
 
     const uint32_t lib_before = f.a->last_irreversible_block_num();
+    BOOST_REQUIRE_GT(lib_before, 0u);
+    const auto irreversible_id = db.get_block_id_for_num(lib_before);
     BOOST_REQUIRE_MESSAGE(db.switch_head_to_certified_sibling(),
                           "switch refused a head whose sibling has a quorum QC");
     BOOST_TEST_MESSAGE("switched #" << num << " to the certified sibling: head now " << db.head_block_id().str());
     BOOST_CHECK(db.head_block_id() == y.id());
     BOOST_CHECK_EQUAL(db.head_block_num(), num);
     BOOST_CHECK_GE(f.a->last_irreversible_block_num(), lib_before);
+    BOOST_CHECK(db.get_block_id_for_num(lib_before) == irreversible_id);
     // The applied branch and fork_db must agree: the next block is built on Y.
     const auto applied = db.fetch_block_by_number(num);
     BOOST_REQUIRE(applied.valid());

@@ -7091,12 +7091,7 @@ namespace graphene { namespace chain {
                         const auto& current = *itr;
                         itr++;
                         if((1 + dpo.last_irreversible_block_num) == current.block_num){
-                            size_t count=0;
-                            for (size_t j = 0; j< CHAIN_MAX_VALIDATORS; j++) {
-                                if(current.current_shuffled_validators_validations[j] == true){//already validated
-                                    count++;
-                                }
-                            }
+                            const auto count = current.count_confirmations();
                             if(count >= (size_t(wso.num_scheduled_validators) * CHAIN_IRREVERSIBLE_THRESHOLD / CHAIN_100_PERCENT)){
                                 modify(dpo, [&](dynamic_global_property_object &_dpo) {
                                     _dpo.last_irreversible_block_num = current.block_num;
@@ -7300,10 +7295,8 @@ namespace graphene { namespace chain {
                                         find = true;
                                         find_obj=*itr;
                                     }
-                                    if(o.current_shuffled_validators_validations[j] == true){//already validated
-                                        count++;
-                                    }
                                 }
+                                count = o.count_confirmations();
                             });
                             break;
                         }
@@ -8813,6 +8806,11 @@ namespace graphene { namespace chain {
                                          const item_ptr &head_item,
                                          const char *why) {
             const uint32_t num = head_item->num;
+            const auto &before_pop = get_dynamic_global_properties();
+            const auto lib = before_pop.last_irreversible_block_num;
+            const auto lib_id = before_pop.last_irreversible_block_id;
+            const auto lib_ref_num = before_pop.last_irreversible_block_ref_num;
+            const auto lib_ref_prefix = before_pop.last_irreversible_block_ref_prefix;
             pop_block();
             if (head_block_id() == head_item->id) {
                 // Same guard as every other pop site: undo() had nothing to revert (committed or
@@ -8823,6 +8821,19 @@ namespace graphene { namespace chain {
                 wlog("${w} switch: pop_block() made no progress at head #${n}, keeping head", ("w", why)("n", num));
                 _fork_db.set_head(head_item);
                 return false;
+            }
+
+            // Both heads have the same parent and lie above LIB. Undo can restore
+            // older properties, but any finality established there still covers the
+            // same ancestor. Preserve it before the replacement block is applied.
+            const auto &parent_properties = get_dynamic_global_properties();
+            if (parent_properties.last_irreversible_block_num < lib) {
+                modify(parent_properties, [&](dynamic_global_property_object &properties) {
+                    properties.last_irreversible_block_num = lib;
+                    properties.last_irreversible_block_id = lib_id;
+                    properties.last_irreversible_block_ref_num = lib_ref_num;
+                    properties.last_irreversible_block_ref_prefix = lib_ref_prefix;
+                });
             }
             try {
                 auto session = start_undo_session();
@@ -9068,18 +9079,13 @@ namespace graphene { namespace chain {
                 o.block_num = block_num;
                 o.block_id = block_id_type(block_id);
                 const validator_schedule_object &wso = get_validator_schedule_object();
-                size_t validator_index=0;
-                size_t i = 0;
-                for (; i < wso.num_scheduled_validators; i+=CHAIN_BLOCK_VALIDATOR_REPEAT) {
-                    if(validator_account != wso.current_shuffled_validators[i]){
-                        o.current_shuffled_validators[validator_index] = account_name_type(wso.current_shuffled_validators[i]);
-                        o.current_shuffled_validators_validations[validator_index] = false;
-                        validator_index++;
+                // The producer is omitted. Unused slots retain an empty name and a false flag.
+                size_t slot = 0;
+                for (size_t i = 0; i < wso.num_scheduled_validators; i += CHAIN_BLOCK_VALIDATOR_REPEAT) {
+                    const auto& name = wso.current_shuffled_validators[i];
+                    if (name != validator_account) {
+                        o.current_shuffled_validators[slot++] = name;
                     }
-                }
-                for (; i < CHAIN_MAX_VALIDATORS; i+=CHAIN_BLOCK_VALIDATOR_REPEAT) {
-                    o.current_shuffled_validators[i] = account_name_type();
-                    o.current_shuffled_validators_validations[i] = false;
                 }
             });
         }
