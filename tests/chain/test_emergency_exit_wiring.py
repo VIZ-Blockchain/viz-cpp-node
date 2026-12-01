@@ -44,6 +44,7 @@ HF17 = CHAIN / 'hardfork.d' / '17.hf'
 SNAPSHOT_CPP = ROOT / 'plugins' / 'snapshot' / 'plugin.cpp'
 CONFIG_HPP = PROTOCOL / 'config.hpp'
 CONFIG_TESTNET_HPP = PROTOCOL / 'config_testnet.hpp'
+CHAIN_VERSION_RE = re.compile(r'#define\s+CHAIN_VERSION\s+\(?\s*version\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)')
 
 FILES = {
     'db_cpp': DB_CPP,
@@ -272,7 +273,7 @@ def wiring_problems(**files):
         problems.append('17.hf does not define CHAIN_HARDFORK_17_VERSION as hardfork_version(version(4, 3, 0))')
 
     for key, label in (('config_hpp', 'config.hpp'), ('config_testnet_hpp', 'config_testnet.hpp')):
-        m = re.search(r'#define\s+CHAIN_VERSION\s+\(?\s*version\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', _masked(files[key]))
+        m = CHAIN_VERSION_RE.search(_masked(files[key]))
         if not m:
             problems.append('CHAIN_VERSION is unreadable in %s' % label)
         elif (int(m.group(1)), int(m.group(2))) < (4, 3):
@@ -310,6 +311,13 @@ def _swap_exit_after_override(text):
     if override_end < 0:
         return None
     return text[:exit_at] + text[override_at:override_end] + '\n' + text[exit_at:override_at] + text[override_end:]
+
+
+def _set_pre_hf17_version(text):
+    match = CHAIN_VERSION_RE.search(_masked(text))
+    if match is None:
+        return None
+    return text[:match.start(1)] + '4, 2, 0' + text[match.end(3):]
 
 
 # A mutation is either a list of (old, new) literal pairs, or a callable on the file text.
@@ -357,10 +365,7 @@ MUTATIONS = {
         ('#define CHAIN_SCHEMA_VERSION                  uint32_t(16)',
          '#define CHAIN_SCHEMA_VERSION                  uint32_t(15)'),
     ],
-    'chain-version-does-not-advertise-hf17': [
-        ('define CHAIN_VERSION                         (version(4, 4, 3))',
-         'define CHAIN_VERSION                         (version(4, 2, 0))'),
-    ],
+    'chain-version-does-not-advertise-hf17': _set_pre_hf17_version,
     'num-hardforks-not-bumped': [
         ('#define CHAIN_NUM_HARDFORKS 18', '#define CHAIN_NUM_HARDFORKS 16'),
     ],
