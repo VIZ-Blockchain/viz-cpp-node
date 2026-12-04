@@ -5,6 +5,10 @@ on:
   push:
     branches:
       - master
+    # A version tag publishes that exact commit as vizblockchain/vizd:<tag> (issue #260).
+    # GitHub does not apply paths-ignore to tag pushes.
+    tags:
+      - 'v*'
     paths-ignore:
       - 'docs/**'
       - '@l10n/**'
@@ -83,13 +87,18 @@ jobs:
                 libraries/protocol/include/graphene/protocol/config.hpp | tr -d ' ' | tr ',' '.')
           test -n "$v" || { echo "cannot read CHAIN_VERSION"; exit 1; }
           echo "value=$v" >> "$GITHUB_OUTPUT"
+          # A release tag must name the version the binary reports, or the image tag lies.
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "tag $GITHUB_REF_NAME does not match CHAIN_VERSION $v"; exit 1
+          fi
 
       - uses: docker/build-push-action@v7
         with:
           context: .
           file: ./share/vizd/docker/Dockerfile-testnet
           push: true
-          tags: vizblockchain/vizd:testnet
+          # On a tag push only the versioned tag moves: the tagged commit may be older than master.
+          tags: ${{ github.ref_type == 'tag' && format('vizblockchain/vizd:testnet-{0}', github.ref_name) || 'vizblockchain/vizd:testnet' }}
           # Lineage, readable from the image itself: `docker inspect` answers "which commit is
           # this" instead of leaving it to be inferred from tags, digests or strings in the binary.
           build-args: |
@@ -107,6 +116,8 @@ jobs:
     # Side-effect: a build_testnet failure now blocks build_prod, which is
     # arguably an improvement (don't ship prod if testnet is broken).
     needs: build_testnet
+    permissions:
+      contents: write  # the GitHub Release created for a version tag
 
     steps:
       - uses: actions/checkout@v6
@@ -166,10 +177,19 @@ jobs:
           context: .
           file: ./share/vizd/docker/Dockerfile-production
           push: true
-          tags: vizblockchain/vizd:latest
+          tags: ${{ github.ref_type == 'tag' && format('vizblockchain/vizd:{0}', github.ref_name) || 'vizblockchain/vizd:latest' }}
           build-args: |
             GIT_REVISION=${{ github.sha }}
             GIT_REF=${{ github.ref_name }}
             VIZD_VERSION=${{ steps.vizdver.outputs.value }}
           cache-from: type=gha,scope=main
           cache-to:   type=gha,scope=main,mode=max
+
+      # The versioned release operators are pointed at; it also becomes "Latest".
+      - name: Create GitHub Release for the tag
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            Docker: `vizblockchain/vizd:${{ github.ref_name }}` (testnet: `vizblockchain/vizd:testnet-${{ github.ref_name }}`), built from ${{ github.sha }}.
