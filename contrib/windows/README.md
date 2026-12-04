@@ -10,7 +10,7 @@
 
 ## Установка
 
-1. Скачайте архив `viz-node-windows-<версия>.zip` из последнего релиза **Windows Build**: https://github.com/VIZ-Blockchain/viz-cpp-node/releases
+1. Скачайте архив `viz-node-windows-<версия>.zip` из последнего предрелиза (pre-release) **Windows Build**: https://github.com/VIZ-Blockchain/viz-cpp-node/releases
 2. Распакуйте его целиком в любую папку — внутри уже лежит всё нужное:
 
 ```
