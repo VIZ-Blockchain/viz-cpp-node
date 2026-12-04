@@ -2,6 +2,7 @@ set(CURRENT_TARGET validator)
 
 list(APPEND CURRENT_TARGET_HEADERS
      include/graphene/plugins/validator/validator.hpp
+     include/graphene/plugins/validator/production_ladder.hpp
      )
 
 list(APPEND CURRENT_TARGET_SOURCES

@@ -30,7 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DB_CPP = ROOT / 'libraries' / 'chain' / 'database.cpp'
 VAL_CPP = ROOT / 'plugins' / 'validator' / 'validator.cpp'
-FILES = {'db_cpp': DB_CPP, 'val_cpp': VAL_CPP}
+LADDER_HPP = ROOT / 'plugins' / 'validator' / 'include' / 'graphene' / 'plugins' / 'validator' / 'production_ladder.hpp'
+FILES = {'db_cpp': DB_CPP, 'val_cpp': VAL_CPP, 'ladder_hpp': LADDER_HPP}
 
 
 def _masked(source):
@@ -94,11 +95,31 @@ def wiring_problems(**files):
     problems = []
     db_cpp = _masked(files['db_cpp'])
     val_cpp = _masked(files['val_cpp'])
+    ladder_hpp = _masked(files['ladder_hpp'])
+
+    # 0. The plugin acts on both free functions (production_ladder.hpp): a refusal the plugin
+    # ignores is no refusal, and consensus_sim tests only what the header decides.
+    plugin = method(val_cpp, 'validator_plugin::impl::maybe_validate_block(')
+    if plugin is None:
+        problems.append('validator_plugin::impl::maybe_validate_block() is missing')
+    else:
+        p = _masked(plugin)
+        if not re.search(r'if\s*\(\s*participation_gate_blocks\([^;]*\)\s*\)\s*'
+                         r'return\s+block_validation_condition::low_participation\s*;', p):
+            problems.append('maybe_validate_block() ignores participation_gate_blocks(): the gate never refuses')
+        ladder = re.search(r'plan_hf16_block\([^;]*;\s*if\s*\(\s*!\s*plan\.produce\s*\)\s*'
+                           r'return\s+block_validation_condition::not_time_yet\s*;', p)
+        gen = p.find('db.generate_block(')
+        if not ladder:
+            problems.append('maybe_validate_block() produces without the ladder saying so: '
+                            'a QC-less handoff block is built and nobody votes for it')
+        elif gen < 0 or gen < ladder.end():
+            problems.append('generate_block() is not after the ladder decision')
 
     # 1. The participation gate.
-    gate = method(val_cpp, 'validator_plugin::impl::maybe_validate_block(')
+    gate = method(ladder_hpp, 'participation_gate_blocks(')
     if gate is None:
-        problems.append('validator_plugin::impl::maybe_validate_block() is missing')
+        problems.append('participation_gate_blocks() is missing')
     else:
         g = _masked(gate)
         refusal = re.search(r'if\s*\(\s*prate\s*<\s*_required_validator_participation\s*&&\s*!\s*quorum_proven\s*\)', g)
@@ -138,23 +159,29 @@ def wiring_problems(**files):
 
 MUTATIONS = {
     'gate-ignores-quorum-proof': (
-        VAL_CPP, 'if (prate < _required_validator_participation && !quorum_proven) {',
+        LADDER_HPP, 'if (prate < _required_validator_participation && !quorum_proven) {',
         'if (prate < _required_validator_participation) {'),
     'gate-ignores-unstick': (
-        VAL_CPP, 'quorum_proven = qc_on_branch(hn) || (hn > 1 && qc_on_branch(hn - 1)) ||\n'
-                 '                                                    db.emergency_unstick_block(now);',
+        LADDER_HPP, 'quorum_proven = qc_on_branch(hn) || (hn > 1 && qc_on_branch(hn - 1)) ||\n'
+                    '                                    db.emergency_unstick_block(now);',
         'quorum_proven = qc_on_branch(hn) || (hn > 1 && qc_on_branch(hn - 1));'),
     'gate-ignores-parent-qc': (
-        VAL_CPP, 'quorum_proven = qc_on_branch(hn) || (hn > 1 && qc_on_branch(hn - 1)) ||',
+        LADDER_HPP, 'quorum_proven = qc_on_branch(hn) || (hn > 1 && qc_on_branch(hn - 1)) ||',
         'quorum_proven = qc_on_branch(hn) ||'),
     'gate-accepts-sibling-qc': (
-        VAL_CPP, 'return qc && qc->block_id == db.find_block_id_for_num(n);',
+        LADDER_HPP, 'return qc && qc->block_id == db.find_block_id_for_num(n);',
         'return qc.valid();'),
     'gate-not-hf16-gated': (
-        VAL_CPP, 'if (db.has_hardfork(CHAIN_HARDFORK_16)) {\n'
-                 '                                db.with_weak_read_lock([&]() {',
+        LADDER_HPP, 'if (db.has_hardfork(CHAIN_HARDFORK_16)) {\n'
+                    '                db.with_weak_read_lock([&]() {',
         'if (true) {\n'
-        '                                db.with_weak_read_lock([&]() {'),
+        '                db.with_weak_read_lock([&]() {'),
+    'plugin-ignores-ladder': (
+        VAL_CPP, 'if (!plan.produce) return block_validation_condition::not_time_yet;',
+        'if (false) return block_validation_condition::not_time_yet;'),
+    'plugin-ignores-gate': (
+        VAL_CPP, 'if (participation_gate_blocks(db, now, _required_validator_participation,',
+        'if (false && participation_gate_blocks(db, now, _required_validator_participation,'),
     'lib-counts-slots': (
         DB_CPP, 'if (std::find(wit_objs.begin(), wit_objs.end(), w) == wit_objs.end())\n'
                 '                        wit_objs.push_back(w);',

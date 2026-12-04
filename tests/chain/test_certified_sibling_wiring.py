@@ -19,15 +19,15 @@ from pathlib import Path
 from test_stall_recovery_wiring import _masked, method
 
 ROOT = Path(__file__).resolve().parents[2]
-VAL_CPP = ROOT / 'plugins' / 'validator' / 'validator.cpp'
+LADDER_HPP = ROOT / 'plugins' / 'validator' / 'include' / 'graphene' / 'plugins' / 'validator' / 'production_ladder.hpp'
 DB_CPP = ROOT / 'libraries' / 'chain' / 'database.cpp'
 
 
 def wiring_problems(val_cpp, db_cpp):
     problems = []
-    body = method(_masked(val_cpp), 'validator_plugin::impl::maybe_validate_block(')
+    body = method(_masked(val_cpp), 'plan_hf16_block(')
     if body is None:
-        return ['validator_plugin::impl::maybe_validate_block() is missing']
+        return ['plan_hf16_block() is missing']
     body = _masked(body)
     call = body.find('db.switch_head_to_certified_sibling()')
     tc = body.find('db.get_timeout_cert_between')
@@ -150,7 +150,7 @@ MUTATIONS = {
 
 
 def selftest():
-    val, db = VAL_CPP.read_text(), DB_CPP.read_text()
+    val, db = LADDER_HPP.read_text(), DB_CPP.read_text()
     failures = []
     for name, (old, new) in MUTATIONS.items():
         n = val.count(old) + db.count(old)
@@ -175,7 +175,7 @@ def main():
     parser.add_argument('--selftest', action='store_true')
     if parser.parse_args().selftest:
         return selftest()
-    problems = wiring_problems(VAL_CPP.read_text(), DB_CPP.read_text())
+    problems = wiring_problems(LADDER_HPP.read_text(), DB_CPP.read_text())
     for p in problems:
         print(f'FINDING: {p}')
     if problems:

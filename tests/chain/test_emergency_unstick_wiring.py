@@ -34,6 +34,7 @@ CONFIG_HPP = ROOT / 'libraries' / 'protocol' / 'include' / 'graphene' / 'protoco
 CONFIG_TESTNET_HPP = ROOT / 'libraries' / 'protocol' / 'include' / 'graphene' / 'protocol' / 'config_testnet.hpp'
 DB_CPP = ROOT / 'libraries' / 'chain' / 'database.cpp'
 VAL_CPP = ROOT / 'plugins' / 'validator' / 'validator.cpp'
+LADDER_HPP = ROOT / 'plugins' / 'validator' / 'include' / 'graphene' / 'plugins' / 'validator' / 'production_ladder.hpp'
 # Layer 3 compares the new block's timestamp with the head's, so while the chain is healthy
 # a producer can only reach the 60 s gap by stamping a block ~60 s into the future. That is
 # what stops it -- not the unstick rule itself -- so the premise is guarded here: widen it
@@ -41,7 +42,7 @@ VAL_CPP = ROOT / 'plugins' / 'validator' / 'validator.cpp'
 CHAIN_PLUGIN_CPP = ROOT / 'plugins' / 'chain' / 'plugin.cpp'
 
 FILES = {'config_hpp': CONFIG_HPP, 'config_testnet_hpp': CONFIG_TESTNET_HPP,
-         'db_cpp': DB_CPP, 'val_cpp': VAL_CPP, 'chain_plugin_cpp': CHAIN_PLUGIN_CPP}
+         'db_cpp': DB_CPP, 'val_cpp': VAL_CPP, 'ladder_hpp': LADDER_HPP, 'chain_plugin_cpp': CHAIN_PLUGIN_CPP}
 
 
 def _masked(source):
@@ -105,6 +106,7 @@ def wiring_problems(**files):
     problems = []
     db_cpp = _masked(files['db_cpp'])
     val_cpp = _masked(files['val_cpp'])
+    ladder_hpp = _masked(files['ladder_hpp'])
 
     # 0. The trigger exists in BOTH config variants and is one minute, as the owner asked.
     #    config.hpp alone is dead weight here: every source includes config_testnet.hpp.
@@ -164,7 +166,7 @@ def wiring_problems(**files):
             problems.append('_generate_block() lets an unstick block carry a TC (a TC needs a parent QC)')
 
     # 4. The validator actually produces such a block instead of waiting forever.
-    if not re.search(r'db\.with_weak_read_lock\([^;]*emergency_unstick_block\(\s*scheduled_time\s*\)', val_cpp):
+    if not re.search(r'db\.with_weak_read_lock\([^;]*emergency_unstick_block\(\s*scheduled_time\s*\)', ladder_hpp):
         problems.append('the validator plugin never asks emergency_unstick_block(): a stalled producer still '
                         'waits for a QC that the network cannot deliver')
 
@@ -254,7 +256,7 @@ MUTATIONS = {
     'generator-allows-tc-on-unstick': (
         DB_CPP, 'FC_ASSERT(!tc && !tc_v2, "An unstick block carries no TC");', ''),
     'validator-never-produces-unstick': (
-        VAL_CPP, 'db.with_weak_read_lock([&]() { return db.emergency_unstick_block(scheduled_time); })',
+        LADDER_HPP, 'db.with_weak_read_lock([&]() { return db.emergency_unstick_block(scheduled_time); })',
         'false'),
     'vote-still-claims-local-qc': (
         VAL_CPP, 'const bool claim_head_qc = certified && !stalled;',
