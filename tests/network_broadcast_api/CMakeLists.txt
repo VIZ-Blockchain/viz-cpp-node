@@ -1,0 +1,5 @@
+add_executable(network_broadcast_accept_relay_tests accept_and_relay_test.cpp)
+target_link_libraries(network_broadcast_accept_relay_tests PRIVATE Boost::unit_test_framework)
+target_include_directories(network_broadcast_accept_relay_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../plugins/network_broadcast_api/include")
+add_test(NAME network_broadcast_accept_relay COMMAND network_broadcast_accept_relay_tests)

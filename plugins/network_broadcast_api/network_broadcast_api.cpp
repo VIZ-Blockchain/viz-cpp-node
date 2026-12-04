@@ -1,4 +1,5 @@
 #include <graphene/plugins/network_broadcast_api/network_broadcast_api_plugin.hpp>
+#include <graphene/plugins/network_broadcast_api/accept_and_relay.hpp>
 #include <graphene/plugins/json_rpc/utility.hpp>
 
 #include <appbase/application.hpp>
@@ -24,6 +25,29 @@ namespace graphene {
                          _chain(appbase::app().get_plugin<chain::plugin>()) {
                 }
 
+                void accept_and_relay(const signed_transaction &trx) {
+                    network_broadcast_api::accept_and_relay(
+                        [&] { _chain.accept_transaction(trx); },
+                        [&] {
+                            return _chain.db().with_weak_read_lock([&] {
+                                return _chain.db().is_known_transaction(trx.id());
+                            });
+                        },
+                        [&] { _p2p.broadcast_transaction(trx); });
+                }
+
+                // For the variants that registered a confirmation callback first: a rejected
+                // transaction will never be in a block, so drop its callback before rethrowing.
+                void accept_and_relay_or_forget(const signed_transaction &trx) {
+                    try {
+                        accept_and_relay(trx);
+                    } catch (...) {
+                        boost::lock_guard<boost::mutex> guard(_mtx);
+                        _callbacks.erase(trx.id());
+                        throw;
+                    }
+                }
+
                 p2p::p2p_plugin &_p2p;
                 chain::plugin &_chain;
                 map<transaction_id_type, confirmation_callback> _callbacks;
@@ -40,27 +64,14 @@ namespace graphene {
 
             DEFINE_API(network_broadcast_api_plugin, broadcast_transaction) {
                 auto n_args = args.args->size();
-                FC_ASSERT(n_args == 1, "Expected at least 1 argument, got 0");
+                FC_ASSERT(n_args >= 1, "Expected at least 1 argument, got 0");
                 auto trx = args.args->at(0).as<signed_transaction>();
                 if (n_args > 1) {
                     const auto max_block_age = args.args->at(1).as<uint32_t>();
                     FC_ASSERT(!check_max_block_age(max_block_age));
                 }
 
-                // Always broadcast to P2P peers even if chain acceptance fails.
-                // This fixes the bug where cli_wallet transactions would not
-                // propagate to other peers when accept_transaction throws
-                // (e.g. duplicate transaction already in pending queue).
-                try {
-                    pimpl->_chain.accept_transaction(trx);
-                } catch (const fc::exception& e) {
-                    // elog (was dlog): apply/assert failures here are otherwise invisible — the API
-                    // still returns {} and (sync) hangs waiting for a block that never includes the
-                    // dropped tx. Surface the exact reason (e.g. leverage worst-case assert) at error level.
-                    elog("accept_transaction failed for ${id}: ${e}, still broadcasting to P2P",
-                         ("id", trx.id())("e", e.to_detail_string()));
-                }
-                pimpl->_p2p.broadcast_transaction(trx);
+                pimpl->accept_and_relay(trx);
 
                 return broadcast_transaction_return();
             }
@@ -86,20 +97,7 @@ namespace graphene {
                     pimpl->_callback_expirations[trx.expiration].push_back(trx.id());
                 }
 
-                // Always broadcast to P2P peers even if chain acceptance fails.
-                // This fixes the bug where cli_wallet transactions would not
-                // propagate to other peers when accept_transaction throws
-                // (e.g. duplicate transaction already in pending queue).
-                try {
-                    pimpl->_chain.accept_transaction(trx);
-                } catch (const fc::exception& e) {
-                    // elog (was dlog): apply/assert failures here are otherwise invisible — the API
-                    // still returns {} and (sync) hangs waiting for a block that never includes the
-                    // dropped tx. Surface the exact reason (e.g. leverage worst-case assert) at error level.
-                    elog("accept_transaction failed for ${id}: ${e}, still broadcasting to P2P",
-                         ("id", trx.id())("e", e.to_detail_string()));
-                }
-                pimpl->_p2p.broadcast_transaction(trx);
+                pimpl->accept_and_relay_or_forget(trx);
                 transfer.complete();
 
                 return {};
@@ -140,20 +138,7 @@ namespace graphene {
                     pimpl->_callback_expirations[trx.expiration].push_back(trx.id());
                 }
 
-                // Always broadcast to P2P peers even if chain acceptance fails.
-                // This fixes the bug where cli_wallet transactions would not
-                // propagate to other peers when accept_transaction throws
-                // (e.g. duplicate transaction already in pending queue).
-                try {
-                    pimpl->_chain.accept_transaction(trx);
-                } catch (const fc::exception& e) {
-                    // elog (was dlog): apply/assert failures here are otherwise invisible — the API
-                    // still returns {} and (sync) hangs waiting for a block that never includes the
-                    // dropped tx. Surface the exact reason (e.g. leverage worst-case assert) at error level.
-                    elog("accept_transaction failed for ${id}: ${e}, still broadcasting to P2P",
-                         ("id", trx.id())("e", e.to_detail_string()));
-                }
-                pimpl->_p2p.broadcast_transaction(trx);
+                pimpl->accept_and_relay_or_forget(trx);
                 transfer.complete();
 
                 return {};

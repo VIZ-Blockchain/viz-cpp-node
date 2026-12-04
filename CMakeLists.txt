@@ -337,6 +337,7 @@ if(BUILD_CONSENSUS_TESTS)
     add_subdirectory(tests/validator_guard)
     add_subdirectory(tests/logging)
     add_subdirectory(tests/webserver)
+    add_subdirectory(tests/network_broadcast_api)
 endif()
 
 if(ENABLE_INSTALLER)
