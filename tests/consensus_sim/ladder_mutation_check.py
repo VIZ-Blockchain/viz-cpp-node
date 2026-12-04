@@ -57,11 +57,19 @@ def build(build_dir):
         raise RuntimeError(f'build failed:\n{r.stderr[-2000:]}')
 
 
-def case_passes(build_dir, case):
+BOOST_TESTS_FAILED = 201  # 200 is a setup error, e.g. no case matches the name
+
+
+def case_result(build_dir, case):
+    """'green', 'red', or a description of why the case did not run."""
     exe = build_dir / 'tests' / 'consensus_sim' / 'consensus_sim_tests'
     r = subprocess.run([str(exe), f'--run_test=production_ladder_suite/{case}'],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
+    if r.returncode == 0:
+        return 'green'
+    if r.returncode == BOOST_TESTS_FAILED:
+        return 'red'
+    return f'did not run (exit {r.returncode}; renamed case?)'
 
 
 def main():
@@ -82,10 +90,13 @@ def main():
             except RuntimeError as e:
                 failures.append(f'{name}: {e}')
                 continue
-            if case_passes(build_dir, case):
+            result = case_result(build_dir, case)
+            if result == 'red':
+                print(f'RED as expected: {name}', flush=True)
+            elif result == 'green':
                 failures.append(f'{name}: {case} stayed GREEN (the scenario is vacuous)')
             else:
-                print(f'RED as expected: {name}', flush=True)
+                failures.append(f'{name}: {case} {result}')
     finally:
         LADDER_HPP.write_text(original)
         build(build_dir)
