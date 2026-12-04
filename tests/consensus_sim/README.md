@@ -82,6 +82,21 @@ and does not replace the native scenarios. `PRODUCTION_SOURCE=/path/database.cpp
 can select an unmodified baseline for a RED comparison. Temporary compiler
 artifacts use `TMPDIR`, or the platform's default temporary directory.
 
+## Validator production ladder
+
+`production_ladder_suite` (`scenarios/test_production_ladder.cpp`) runs the
+validator plugin's HF16 block-production ladder and participation gate. Both live
+in `plugins/validator/include/graphene/plugins/validator/production_ladder.hpp`
+as free functions over the database, so the suite calls the code `vizd` runs,
+with time as an argument and without the plugin, p2p or a wall clock. It covers
+the ordinary steps (parent QC, wait, late QC, unstick, pre-HF16) and replays the
+01.11, 02.11 and 05.11.2026 mainnet stalls. It is built only with
+`BUILD_TESTNET=ON` and `-DCHAIN_TESTNET_VALIDATORS=4` or `21`. To prove each
+stall replay fails on the pre-fix logic, run
+`python3 tests/consensus_sim/ladder_mutation_check.py --build-dir <build dir>`.
+It mutates the header, rebuilds, expects the matching case to go red, and
+restores the header afterwards.
+
 ## Coverage
 
 ```

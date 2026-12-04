@@ -242,7 +242,20 @@ BOOST_AUTO_TEST_CASE(certified_sibling_is_taken_before_any_rebuild) {
     fixture f(0x1ADE4u);
     auto& db = f.a->db();
     auto [x, y] = f.sibling_pair();
-    push_quorum_votes(*f.a, f.gp, f.keys, y, quorum_of(db));
+    // The QC reaches `a` as a certificate only (remember_block_qc: the path of a QC carried in a
+    // block header), not as votes: with the votes in a's tally the vote-count convergence would
+    // take Y too, and this case could not tell the certified-sibling rule apart from it.
+    BOOST_REQUIRE(f.b->head_block_id() == y.id());
+    push_quorum_votes(*f.b, f.gp, f.keys, y, quorum_of(f.b->db()));
+    const auto qc = f.b->db().get_block_qc(y.block_num());
+    BOOST_REQUIRE_MESSAGE(qc.valid() && qc->block_id == y.id(), "PREMISE: no QC for Y on b");
+    block_qc_certificate cert;
+    cert.block_num = qc->block_num; cert.block_id = qc->block_id; cert.round = qc->round;
+    for (const auto& sv : qc->signatures) cert.signatures.emplace(sv.first, sv.second);
+    db.remember_block_qc(cert);
+    const auto held = db.get_block_qc(y.block_num());
+    BOOST_REQUIRE_MESSAGE(held.valid() && held->block_id == y.id(), "PREMISE: a does not hold Y's QC");
+    BOOST_REQUIRE_MESSAGE(!db.canonical_sibling_id().valid(), "PREMISE: vote-count convergence would pick Y");
     BOOST_REQUIRE_MESSAGE(db.head_block_id() == x.id(), "PREMISE: head moved before the ladder ran");
     // Two slots: Y is one slot after X, so the slot after X is Y's own.
     const auto s = plan_at(*f.a, 2, ms(0));
