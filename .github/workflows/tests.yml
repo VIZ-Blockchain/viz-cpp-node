@@ -112,6 +112,7 @@ jobs:
           python3 scripts/check_offline_tests_registered.py --selftest
           python3 tests/consensus_sim/production_safety_offline.py
           python3 scripts/hardfork_readiness.py --selftest
+          python3 scripts/stall_check.py --selftest
           node --test tests/block_log/archive_merge.test.cjs
 
       - name: Install build deps
