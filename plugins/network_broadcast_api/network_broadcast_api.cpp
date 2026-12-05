@@ -1,5 +1,8 @@
 #include <graphene/plugins/network_broadcast_api/network_broadcast_api_plugin.hpp>
 #include <graphene/plugins/network_broadcast_api/accept_and_relay.hpp>
+#include <graphene/plugins/network_broadcast_api/same_signed_transaction.hpp>
+#include <graphene/chain/chain_objects.hpp>      // transaction_object.hpp needs its `bip` alias
+#include <graphene/chain/transaction_object.hpp>
 #include <graphene/plugins/json_rpc/utility.hpp>
 
 #include <appbase/application.hpp>
@@ -29,8 +32,14 @@ namespace graphene {
                     network_broadcast_api::accept_and_relay(
                         [&] { _chain.accept_transaction(trx); },
                         [&] {
-                            return _chain.db().with_weak_read_lock([&] {
-                                return _chain.db().is_known_transaction(trx.id());
+                            // The ID alone is not enough: it does not cover the signatures, so
+                            // a request with the same body and other signatures would pass.
+                            auto &db = _chain.db();
+                            return db.with_weak_read_lock([&] {
+                                const auto &idx = db.get_index<graphene::chain::transaction_index>()
+                                                      .indices().get<graphene::chain::by_trx_id>();
+                                const auto itr = idx.find(trx.id());
+                                return itr != idx.end() && same_signed_transaction(itr->packed_trx, trx);
                             });
                         },
                         [&] { _p2p.broadcast_transaction(trx); });

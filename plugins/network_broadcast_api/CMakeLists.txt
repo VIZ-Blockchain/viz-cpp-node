@@ -3,6 +3,7 @@ set(CURRENT_TARGET network_broadcast_api)
 list(APPEND CURRENT_TARGET_HEADERS
      include/graphene/plugins/network_broadcast_api/network_broadcast_api_plugin.hpp
      include/graphene/plugins/network_broadcast_api/accept_and_relay.hpp
+     include/graphene/plugins/network_broadcast_api/same_signed_transaction.hpp
      )
 
 list(APPEND CURRENT_TARGET_SOURCES
