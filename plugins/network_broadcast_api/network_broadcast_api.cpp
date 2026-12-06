@@ -1,4 +1,9 @@
 #include <graphene/plugins/network_broadcast_api/network_broadcast_api_plugin.hpp>
+#include <graphene/plugins/network_broadcast_api/accept_and_relay.hpp>
+#include <graphene/plugins/network_broadcast_api/confirmation_callbacks.hpp>
+#include <graphene/plugins/network_broadcast_api/same_signed_transaction.hpp>
+#include <graphene/chain/chain_objects.hpp>      // transaction_object.hpp needs its `bip` alias
+#include <graphene/chain/transaction_object.hpp>
 #include <graphene/plugins/json_rpc/utility.hpp>
 
 #include <appbase/application.hpp>
@@ -16,18 +21,64 @@ namespace graphene {
             using fc::optional;
 
 
-            using confirmation_callback = std::function<void(broadcast_transaction_synchronous_t)>;
-
             struct network_broadcast_api_plugin::impl final {
             public:
                 impl() : _p2p(appbase::app().get_plugin<p2p::p2p_plugin>()),
                          _chain(appbase::app().get_plugin<chain::plugin>()) {
                 }
 
+                void accept_and_relay(const signed_transaction &trx) {
+                    network_broadcast_api::accept_and_relay(
+                        [&] { _chain.accept_transaction(trx); },
+                        [&] {
+                            // The ID alone is not enough: it does not cover the signatures, so
+                            // a request with the same body and other signatures would pass.
+                            auto &db = _chain.db();
+                            return db.with_weak_read_lock([&] {
+                                const auto &idx = db.get_index<graphene::chain::transaction_index>()
+                                                      .indices().get<graphene::chain::by_trx_id>();
+                                const auto itr = idx.find(trx.id());
+                                return itr != idx.end() && same_signed_transaction(itr->packed_trx, trx);
+                            });
+                        },
+                        [&] { _p2p.broadcast_transaction(trx); });
+                }
+
+                // For the variants that answer when the transaction reaches a block or expires.
+                // The callback is registered before the push, so a block cannot slip in between,
+                // but it is not answered until the push has accepted this very request: a block
+                // may carry the same ID while the push is still running or about to fail.
+                // A rejected request is answered with its rejection only, so drop its
+                // registration before rethrowing: its own one, another request may wait for the
+                // same ID.
+                template<typename Msg>
+                void accept_and_relay_with_confirmation(const signed_transaction &trx, Msg msg) {
+                    callbacks::registration registration;
+                    {
+                        boost::lock_guard<boost::mutex> guard(_mtx);
+                        registration = _callbacks.add(trx.id(), trx.expiration,
+                            [msg](const broadcast_transaction_synchronous_t &r) {
+                                if (msg->valid()) {
+                                    msg->result(r);
+                                }
+                            });
+                    }
+                    try {
+                        accept_and_relay(trx);
+                    } catch (...) {
+                        boost::lock_guard<boost::mutex> guard(_mtx);
+                        _callbacks.remove(registration);
+                        throw;
+                    }
+                    boost::lock_guard<boost::mutex> guard(_mtx);
+                    _callbacks.accept(registration);
+                }
+
+                using callbacks = confirmation_callbacks<transaction_id_type, time_point_sec, broadcast_transaction_synchronous_t>;
+
                 p2p::p2p_plugin &_p2p;
                 chain::plugin &_chain;
-                map<transaction_id_type, confirmation_callback> _callbacks;
-                map<time_point_sec, vector<transaction_id_type> > _callback_expirations;
+                callbacks _callbacks;
                 boost::mutex _mtx;
             };
 
@@ -40,27 +91,14 @@ namespace graphene {
 
             DEFINE_API(network_broadcast_api_plugin, broadcast_transaction) {
                 auto n_args = args.args->size();
-                FC_ASSERT(n_args == 1, "Expected at least 1 argument, got 0");
+                FC_ASSERT(n_args >= 1, "Expected at least 1 argument, got 0");
                 auto trx = args.args->at(0).as<signed_transaction>();
                 if (n_args > 1) {
                     const auto max_block_age = args.args->at(1).as<uint32_t>();
                     FC_ASSERT(!check_max_block_age(max_block_age));
                 }
 
-                // Always broadcast to P2P peers even if chain acceptance fails.
-                // This fixes the bug where cli_wallet transactions would not
-                // propagate to other peers when accept_transaction throws
-                // (e.g. duplicate transaction already in pending queue).
-                try {
-                    pimpl->_chain.accept_transaction(trx);
-                } catch (const fc::exception& e) {
-                    // elog (was dlog): apply/assert failures here are otherwise invisible — the API
-                    // still returns {} and (sync) hangs waiting for a block that never includes the
-                    // dropped tx. Surface the exact reason (e.g. leverage worst-case assert) at error level.
-                    elog("accept_transaction failed for ${id}: ${e}, still broadcasting to P2P",
-                         ("id", trx.id())("e", e.to_detail_string()));
-                }
-                pimpl->_p2p.broadcast_transaction(trx);
+                pimpl->accept_and_relay(trx);
 
                 return broadcast_transaction_return();
             }
@@ -76,30 +114,7 @@ namespace graphene {
 
                 // Delegate connection handlers to callback
                 msg_pack_transfer transfer(args);
-                {
-                    boost::lock_guard<boost::mutex> guard(pimpl->_mtx);
-                    pimpl->_callbacks[trx.id()] = [msg = transfer.msg()](broadcast_transaction_synchronous_t r) {
-                        if (msg->valid()) {
-                            msg->result(std::move(r));
-                        }
-                    };
-                    pimpl->_callback_expirations[trx.expiration].push_back(trx.id());
-                }
-
-                // Always broadcast to P2P peers even if chain acceptance fails.
-                // This fixes the bug where cli_wallet transactions would not
-                // propagate to other peers when accept_transaction throws
-                // (e.g. duplicate transaction already in pending queue).
-                try {
-                    pimpl->_chain.accept_transaction(trx);
-                } catch (const fc::exception& e) {
-                    // elog (was dlog): apply/assert failures here are otherwise invisible — the API
-                    // still returns {} and (sync) hangs waiting for a block that never includes the
-                    // dropped tx. Surface the exact reason (e.g. leverage worst-case assert) at error level.
-                    elog("accept_transaction failed for ${id}: ${e}, still broadcasting to P2P",
-                         ("id", trx.id())("e", e.to_detail_string()));
-                }
-                pimpl->_p2p.broadcast_transaction(trx);
+                pimpl->accept_and_relay_with_confirmation(trx, transfer.msg());
                 transfer.complete();
 
                 return {};
@@ -129,31 +144,7 @@ namespace graphene {
 
                 // Delegate connection handlers to callback
                 msg_pack_transfer transfer(args);
-
-                {
-                    boost::lock_guard<boost::mutex> guard(pimpl->_mtx);
-                    pimpl->_callbacks[trx.id()] = [msg = transfer.msg()](broadcast_transaction_synchronous_t r) {
-                        if (msg->valid()) {
-                            msg->result(std::move(r));
-                        }
-                    };
-                    pimpl->_callback_expirations[trx.expiration].push_back(trx.id());
-                }
-
-                // Always broadcast to P2P peers even if chain acceptance fails.
-                // This fixes the bug where cli_wallet transactions would not
-                // propagate to other peers when accept_transaction throws
-                // (e.g. duplicate transaction already in pending queue).
-                try {
-                    pimpl->_chain.accept_transaction(trx);
-                } catch (const fc::exception& e) {
-                    // elog (was dlog): apply/assert failures here are otherwise invisible — the API
-                    // still returns {} and (sync) hangs waiting for a block that never includes the
-                    // dropped tx. Surface the exact reason (e.g. leverage worst-case assert) at error level.
-                    elog("accept_transaction failed for ${id}: ${e}, still broadcasting to P2P",
-                         ("id", trx.id())("e", e.to_detail_string()));
-                }
-                pimpl->_p2p.broadcast_transaction(trx);
+                pimpl->accept_and_relay_with_confirmation(trx, transfer.msg());
                 transfer.complete();
 
                 return {};
@@ -196,38 +187,17 @@ namespace graphene {
             void network_broadcast_api_plugin::on_applied_block(const signed_block &b) { try {
                     boost::lock_guard< boost::mutex > guard( pimpl->_mtx );
                     int32_t block_num = int32_t(b.block_num());
-                    if( pimpl->_callbacks.size() ) {
+                    if( !pimpl->_callbacks.empty() ) {
                         for( size_t trx_num = 0; trx_num < b.transactions.size(); ++trx_num ) {
-                            const auto& trx = b.transactions[trx_num];
-                            auto id = trx.id();
-                            auto itr = pimpl->_callbacks.find( id );
-                            if( itr ==pimpl-> _callbacks.end() ) continue;
-                            itr->second( broadcast_transaction_synchronous_t( id, block_num, int32_t( trx_num ), false ) );
-                            pimpl->_callbacks.erase( itr );
+                            const auto id = b.transactions[trx_num].id();
+                            pimpl->_callbacks.confirm( id, broadcast_transaction_synchronous_t( id, block_num, int32_t( trx_num ), false ) );
                         }
                     }
 
-                    /// clear all expirations
-                    while( true ) {
-                        auto exp_it = pimpl->_callback_expirations.begin();
-                        if( exp_it == pimpl->_callback_expirations.end() )
-                            break;
-                        if( exp_it->first >= b.timestamp )
-                            break;
-                        for( const transaction_id_type& txid : exp_it->second ) {
-                            auto cb_it = pimpl->_callbacks.find( txid );
-                            // If it's empty, that means the transaction has been confirmed and has been deleted by the above check.
-                            if( cb_it == pimpl->_callbacks.end() )
-                                continue;
-
-                            confirmation_callback callback = cb_it->second;
-                            transaction_id_type txid_byval = txid;    // can't pass in by reference as it's going to be deleted
-                            callback( broadcast_transaction_synchronous_t( txid_byval, block_num, -1, true ) );
-
-                            pimpl->_callbacks.erase( cb_it );
-                        }
-                        pimpl->_callback_expirations.erase( exp_it );
-                    }
+                    /// The confirmed ones are gone by now, the rest of the expired never made it
+                    pimpl->_callbacks.expire( b.timestamp, [&]( const transaction_id_type& id ) {
+                        return broadcast_transaction_synchronous_t( id, block_num, -1, true );
+                    } );
                 } FC_LOG_AND_RETHROW() }
         }
     }
