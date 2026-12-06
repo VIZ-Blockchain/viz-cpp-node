@@ -1,5 +1,6 @@
 #include <graphene/plugins/network_broadcast_api/network_broadcast_api_plugin.hpp>
 #include <graphene/plugins/network_broadcast_api/accept_and_relay.hpp>
+#include <graphene/plugins/network_broadcast_api/confirmation_callbacks.hpp>
 #include <graphene/plugins/network_broadcast_api/same_signed_transaction.hpp>
 #include <graphene/chain/chain_objects.hpp>      // transaction_object.hpp needs its `bip` alias
 #include <graphene/chain/transaction_object.hpp>
@@ -45,22 +46,36 @@ namespace graphene {
                         [&] { _p2p.broadcast_transaction(trx); });
                 }
 
-                // For the variants that registered a confirmation callback first: a rejected
-                // transaction will never be in a block, so drop its callback before rethrowing.
-                void accept_and_relay_or_forget(const signed_transaction &trx) {
+                // For the variants that answer when the transaction reaches a block or expires.
+                // The callback is registered before the push, so a block cannot slip in between.
+                // A rejected request will never be answered that way, so drop its registration
+                // before rethrowing: its own one only, another request may wait for the same ID.
+                template<typename Msg>
+                void accept_and_relay_with_confirmation(const signed_transaction &trx, Msg msg) {
+                    callbacks::registration registration;
+                    {
+                        boost::lock_guard<boost::mutex> guard(_mtx);
+                        registration = _callbacks.add(trx.id(), trx.expiration,
+                            [msg](broadcast_transaction_synchronous_t r) {
+                                if (msg->valid()) {
+                                    msg->result(std::move(r));
+                                }
+                            });
+                    }
                     try {
                         accept_and_relay(trx);
                     } catch (...) {
                         boost::lock_guard<boost::mutex> guard(_mtx);
-                        _callbacks.erase(trx.id());
+                        _callbacks.remove(registration);
                         throw;
                     }
                 }
 
+                using callbacks = confirmation_callbacks<transaction_id_type, time_point_sec, confirmation_callback>;
+
                 p2p::p2p_plugin &_p2p;
                 chain::plugin &_chain;
-                map<transaction_id_type, confirmation_callback> _callbacks;
-                map<time_point_sec, vector<transaction_id_type> > _callback_expirations;
+                callbacks _callbacks;
                 boost::mutex _mtx;
             };
 
@@ -96,17 +111,7 @@ namespace graphene {
 
                 // Delegate connection handlers to callback
                 msg_pack_transfer transfer(args);
-                {
-                    boost::lock_guard<boost::mutex> guard(pimpl->_mtx);
-                    pimpl->_callbacks[trx.id()] = [msg = transfer.msg()](broadcast_transaction_synchronous_t r) {
-                        if (msg->valid()) {
-                            msg->result(std::move(r));
-                        }
-                    };
-                    pimpl->_callback_expirations[trx.expiration].push_back(trx.id());
-                }
-
-                pimpl->accept_and_relay_or_forget(trx);
+                pimpl->accept_and_relay_with_confirmation(trx, transfer.msg());
                 transfer.complete();
 
                 return {};
@@ -136,18 +141,7 @@ namespace graphene {
 
                 // Delegate connection handlers to callback
                 msg_pack_transfer transfer(args);
-
-                {
-                    boost::lock_guard<boost::mutex> guard(pimpl->_mtx);
-                    pimpl->_callbacks[trx.id()] = [msg = transfer.msg()](broadcast_transaction_synchronous_t r) {
-                        if (msg->valid()) {
-                            msg->result(std::move(r));
-                        }
-                    };
-                    pimpl->_callback_expirations[trx.expiration].push_back(trx.id());
-                }
-
-                pimpl->accept_and_relay_or_forget(trx);
+                pimpl->accept_and_relay_with_confirmation(trx, transfer.msg());
                 transfer.complete();
 
                 return {};
@@ -190,38 +184,19 @@ namespace graphene {
             void network_broadcast_api_plugin::on_applied_block(const signed_block &b) { try {
                     boost::lock_guard< boost::mutex > guard( pimpl->_mtx );
                     int32_t block_num = int32_t(b.block_num());
-                    if( pimpl->_callbacks.size() ) {
+                    if( !pimpl->_callbacks.empty() ) {
                         for( size_t trx_num = 0; trx_num < b.transactions.size(); ++trx_num ) {
-                            const auto& trx = b.transactions[trx_num];
-                            auto id = trx.id();
-                            auto itr = pimpl->_callbacks.find( id );
-                            if( itr ==pimpl-> _callbacks.end() ) continue;
-                            itr->second( broadcast_transaction_synchronous_t( id, block_num, int32_t( trx_num ), false ) );
-                            pimpl->_callbacks.erase( itr );
+                            const auto id = b.transactions[trx_num].id();
+                            pimpl->_callbacks.confirm( id, [&]( const confirmation_callback& callback ) {
+                                callback( broadcast_transaction_synchronous_t( id, block_num, int32_t( trx_num ), false ) );
+                            } );
                         }
                     }
 
-                    /// clear all expirations
-                    while( true ) {
-                        auto exp_it = pimpl->_callback_expirations.begin();
-                        if( exp_it == pimpl->_callback_expirations.end() )
-                            break;
-                        if( exp_it->first >= b.timestamp )
-                            break;
-                        for( const transaction_id_type& txid : exp_it->second ) {
-                            auto cb_it = pimpl->_callbacks.find( txid );
-                            // If it's empty, that means the transaction has been confirmed and has been deleted by the above check.
-                            if( cb_it == pimpl->_callbacks.end() )
-                                continue;
-
-                            confirmation_callback callback = cb_it->second;
-                            transaction_id_type txid_byval = txid;    // can't pass in by reference as it's going to be deleted
-                            callback( broadcast_transaction_synchronous_t( txid_byval, block_num, -1, true ) );
-
-                            pimpl->_callbacks.erase( cb_it );
-                        }
-                        pimpl->_callback_expirations.erase( exp_it );
-                    }
+                    /// The confirmed ones are gone by now, the rest of the expired never made it
+                    pimpl->_callbacks.expire( b.timestamp, [&]( const transaction_id_type& id, const confirmation_callback& callback ) {
+                        callback( broadcast_transaction_synchronous_t( id, block_num, -1, true ) );
+                    } );
                 } FC_LOG_AND_RETHROW() }
         }
     }
