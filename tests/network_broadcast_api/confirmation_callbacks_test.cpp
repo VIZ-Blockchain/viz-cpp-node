@@ -7,20 +7,27 @@
 
 namespace {
     using callbacks = graphene::plugins::network_broadcast_api::confirmation_callbacks<
-        int, int, std::function<void(const std::string &)> >;
+        int, int, std::string>;
 
     struct fixture {
         callbacks cbs;
         std::string log;
 
-        callbacks::registration add(int id, int expiration, const std::string &who) {
+        /// A request whose acceptance is still running.
+        callbacks::registration add_pending(int id, int expiration, const std::string &who) {
             return cbs.add(id, expiration, [this, who](const std::string &what) { log += who + what + " "; });
         }
+        /// A request the node has accepted.
+        callbacks::registration add(int id, int expiration, const std::string &who) {
+            const auto r = add_pending(id, expiration, who);
+            cbs.accept(r);
+            return r;
+        }
         void confirm(int id) {
-            cbs.confirm(id, [](const std::function<void(const std::string &)> &cb) { cb("+"); });
+            cbs.confirm(id, "+");
         }
         void expire(int now) {
-            cbs.expire(now, [](int, const std::function<void(const std::string &)> &cb) { cb("-"); });
+            cbs.expire(now, [](int) { return std::string("-"); });
         }
     };
 }
@@ -66,13 +73,52 @@ BOOST_FIXTURE_TEST_CASE(expiration_is_strictly_before_now, fixture) {
     BOOST_CHECK_EQUAL(log, "");
 }
 
-// The failing call may lose the race with the block that confirms its ID.
-BOOST_FIXTURE_TEST_CASE(removing_a_confirmed_registration_is_a_no_op, fixture) {
-    const auto r = add(7, 100, "a");
-    add(8, 100, "b");
+// PR #307 review: a block may carry the ID while the request is still being accepted. The
+// request is not answered until its own outcome is known.
+BOOST_FIXTURE_TEST_CASE(confirmation_before_acceptance_is_delivered_on_acceptance, fixture) {
+    const auto r = add_pending(7, 100, "a");
     confirm(7);
-    cbs.remove(r);
+    BOOST_CHECK_EQUAL(log, "");
 
-    confirm(8);
-    BOOST_CHECK_EQUAL(log, "a+ b+ ");
+    cbs.accept(r);
+    BOOST_CHECK_EQUAL(log, "a+ ");
+    BOOST_CHECK(cbs.empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(confirmation_before_rejection_is_never_delivered, fixture) {
+    add(7, 100, "a");
+    const auto r = add_pending(7, 100, "b");
+    confirm(7);
+    BOOST_CHECK_EQUAL(log, "a+ ");
+
+    cbs.remove(r);
+    cbs.accept(r);
+    confirm(7);
+    expire(101);
+    BOOST_CHECK_EQUAL(log, "a+ ");
+    BOOST_CHECK(cbs.empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(expiration_before_acceptance_waits_for_the_outcome_too, fixture) {
+    const auto accepted = add_pending(7, 100, "a");
+    const auto rejected = add_pending(8, 100, "b");
+    expire(101);
+    expire(102);
+    BOOST_CHECK_EQUAL(log, "");
+
+    cbs.accept(accepted);
+    cbs.remove(rejected);
+    BOOST_CHECK_EQUAL(log, "a- ");
+    BOOST_CHECK(cbs.empty());
+}
+
+// The first result seen while pending is the one delivered.
+BOOST_FIXTURE_TEST_CASE(pending_registration_keeps_its_confirmation_past_expiration, fixture) {
+    const auto r = add_pending(7, 100, "a");
+    confirm(7);
+    expire(101);
+
+    cbs.accept(r);
+    BOOST_CHECK_EQUAL(log, "a+ ");
+    BOOST_CHECK(cbs.empty());
 }
