@@ -19,13 +19,13 @@ from pathlib import Path
 from test_stall_recovery_wiring import _masked, method
 
 ROOT = Path(__file__).resolve().parents[2]
-VAL_CPP = ROOT / 'plugins' / 'validator' / 'validator.cpp'
+LADDER_HPP = ROOT / 'plugins' / 'validator' / 'include' / 'graphene' / 'plugins' / 'validator' / 'production_ladder.hpp'
 
 
 def wiring_problems(val_cpp):
-    body = method(_masked(val_cpp), 'validator_plugin::impl::maybe_validate_block(')
+    body = method(_masked(val_cpp), 'plan_hf16_block(')
     if body is None:
-        return ['validator_plugin::impl::maybe_validate_block() is missing']
+        return ['plan_hf16_block() is missing']
     body = _masked(body)
     problems = []
     guard = re.search(r'if\s*\(\s*base\s*&&\s*hfp\.next_hardfork\s*==\s*CHAIN_HARDFORK_18_VERSION\s*&&\s*'
@@ -52,7 +52,7 @@ MUTATIONS = {
 
 
 def selftest():
-    src = VAL_CPP.read_text()
+    src = LADDER_HPP.read_text()
     failures = []
     for name, (old, new) in MUTATIONS.items():
         if src.count(old) != 1:
@@ -74,7 +74,7 @@ def main():
     parser.add_argument('--selftest', action='store_true')
     if parser.parse_args().selftest:
         return selftest()
-    problems = wiring_problems(VAL_CPP.read_text())
+    problems = wiring_problems(LADDER_HPP.read_text())
     for p in problems:
         print(f'FINDING: {p}')
     if problems:

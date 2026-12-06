@@ -303,7 +303,9 @@ jobs:
             # legal_tc_progress_suite exists only in this arm; certified_sibling_switch_suite is built
             # in both the 4- and 21-validator arms, but this arm runs only named suites, so it must be
             # listed here or it would be built and never executed (the 21-validator arm runs all).
-            "${run[@]}" --filter legal_tc_progress_suite,certified_sibling_switch_suite
+            "${run[@]}" --filter legal_tc_progress_suite,certified_sibling_switch_suite,production_ladder_suite
+            # Each stall replay must fail on the pre-fix ladder logic it guards (#259).
+            python3 ../../../tests/consensus_sim/ladder_mutation_check.py --build-dir ../..
           else
             "${run[@]}"
           fi

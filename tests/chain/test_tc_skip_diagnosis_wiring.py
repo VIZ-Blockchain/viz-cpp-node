@@ -33,7 +33,7 @@ from pathlib import Path
 from test_stall_recovery_wiring import _masked, method
 
 ROOT = Path(__file__).resolve().parents[2]
-VAL_CPP = ROOT / 'plugins' / 'validator' / 'validator.cpp'
+LADDER_HPP = ROOT / 'plugins' / 'validator' / 'include' / 'graphene' / 'plugins' / 'validator' / 'production_ladder.hpp'
 DB_CPP = ROOT / 'libraries' / 'chain' / 'database.cpp'
 
 DIAG = 'timeout_cert_window_diagnosis database::diagnose_timeout_cert_window_v2('
@@ -68,9 +68,9 @@ def wiring_problems(val_cpp, db_cpp):
            re.search(r'while \(it != _timeout_votes\.begin\(\)\s*&&', diag):
             problems.append('the walk itself is capped: a stall can push the answer far below the newest round')
 
-    body_raw = method(val_cpp, 'validator_plugin::impl::maybe_validate_block(')
+    body_raw = method(val_cpp, 'plan_hf16_block(')
     if body_raw is None:
-        problems.append('validator_plugin::impl::maybe_validate_block() is missing')
+        problems.append('plan_hf16_block() is missing')
     else:
         # Ordering is judged on the masked copy (same length, literals blanked); the log
         # arguments are code, but the format string between them is a literal, so the
@@ -125,7 +125,7 @@ MUTATIONS = {
 
 
 def selftest():
-    val, db = VAL_CPP.read_text(), DB_CPP.read_text()
+    val, db = LADDER_HPP.read_text(), DB_CPP.read_text()
     failures = []
     for name, (old, new) in MUTATIONS.items():
         n = val.count(old) + db.count(old)
@@ -150,7 +150,7 @@ def main():
     parser.add_argument('--selftest', action='store_true')
     if parser.parse_args().selftest:
         return selftest()
-    problems = wiring_problems(VAL_CPP.read_text(), DB_CPP.read_text())
+    problems = wiring_problems(LADDER_HPP.read_text(), DB_CPP.read_text())
     for p in problems:
         print(f'FINDING: {p}')
     if problems:

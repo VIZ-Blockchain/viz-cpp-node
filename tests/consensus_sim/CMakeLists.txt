@@ -95,13 +95,17 @@ if(BUILD_TESTNET)
     # quorum: four identities (quorum three, producer excluded) is the minimum, and the native
     # 21-validator build runs the same fixture because only registered voters are scheduled.
     if(CHAIN_TESTNET_VALIDATORS STREQUAL "4" OR CHAIN_TESTNET_VALIDATORS STREQUAL "21")
-        list(APPEND SCENARIO_SOURCES scenarios/test_certified_sibling_switch.cpp)
+        list(APPEND SCENARIO_SOURCES
+            scenarios/test_certified_sibling_switch.cpp
+            scenarios/test_production_ladder.cpp)
     endif()
 else()
     message(STATUS "PM audit consensus regressions require BUILD_TESTNET=ON")
 endif()
 
 add_executable(consensus_sim_tests ${SCENARIO_SOURCES})
+# production_ladder.hpp only: the header depends on the chain library alone, the plugin is not linked.
+target_include_directories(consensus_sim_tests PRIVATE ${CMAKE_SOURCE_DIR}/plugins/validator/include)
 
 target_link_libraries(consensus_sim_tests
     PRIVATE consensus_sim_harness
