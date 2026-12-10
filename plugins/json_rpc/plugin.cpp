@@ -1,5 +1,6 @@
 #include <graphene/plugins/json_rpc/plugin.hpp>
 #include <graphene/plugins/json_rpc/utility.hpp>
+#include <graphene/plugins/json_rpc/batch_runner.hpp>
 
 #include <boost/algorithm/string.hpp>
 
@@ -317,28 +318,23 @@ namespace graphene {
                 }
 
                 void rpc(vector<fc::variant> messages, response_handler_type response_handler) {
+                    auto batch = std::make_shared<vector<fc::variant>>(std::move(messages));
                     auto responses = std::make_shared<vector<json_rpc_response>>();
 
-                    responses->reserve(messages.size());
+                    responses->reserve(batch->size());
 
-                    std::function<void()> next_handler = [response_handler, responses]{
-                        response_handler(fc::json::to_string(*responses.get()));
-                    };
-
-                    for (auto it = messages.rbegin(); messages.rend() != it; ++it) {
-                        auto v = *it;
-
-                        next_handler = [next_handler, responses, v, this]{
-                            msg_pack msg([next_handler, responses](json_rpc_response &response){
+                    batch_runner::run(batch->size(),
+                        [this, batch, responses](std::size_t index, std::function<void()> done) {
+                            msg_pack msg([responses, done](json_rpc_response &response){
                                 responses->push_back(response);
-                                next_handler();
+                                done();
                             });
 
-                            this->rpc(v, msg);
-                        };
-                    }
-
-                    next_handler();
+                            this->rpc((*batch)[index], msg);
+                        },
+                        [response_handler, responses]{
+                            response_handler(fc::json::to_string(*responses.get()));
+                        });
                 }
 
                 void initialize() {
