@@ -70,8 +70,20 @@ namespace graphene {
                         _callbacks.remove(registration);
                         throw;
                     }
-                    boost::lock_guard<boost::mutex> guard(_mtx);
-                    _callbacks.accept(registration);
+                    callbacks::answers answers;
+                    {
+                        boost::lock_guard<boost::mutex> guard(_mtx);
+                        _callbacks.accept(registration, answers);
+                    }
+                    run(answers);
+                }
+
+                /// Called with _mtx released: an answer may start the next request of a batch
+                /// right here, and that request locks _mtx.
+                static void run(const std::vector<std::function<void()>> &answers) {
+                    for (const auto &answer : answers) {
+                        answer();
+                    }
                 }
 
                 using callbacks = confirmation_callbacks<transaction_id_type, time_point_sec, broadcast_transaction_synchronous_t>;
@@ -185,19 +197,23 @@ namespace graphene {
             }
 
             void network_broadcast_api_plugin::on_applied_block(const signed_block &b) { try {
-                    boost::lock_guard< boost::mutex > guard( pimpl->_mtx );
-                    int32_t block_num = int32_t(b.block_num());
-                    if( !pimpl->_callbacks.empty() ) {
-                        for( size_t trx_num = 0; trx_num < b.transactions.size(); ++trx_num ) {
-                            const auto id = b.transactions[trx_num].id();
-                            pimpl->_callbacks.confirm( id, broadcast_transaction_synchronous_t( id, block_num, int32_t( trx_num ), false ) );
+                    impl::callbacks::answers answers;
+                    {
+                        boost::lock_guard< boost::mutex > guard( pimpl->_mtx );
+                        int32_t block_num = int32_t(b.block_num());
+                        if( !pimpl->_callbacks.empty() ) {
+                            for( size_t trx_num = 0; trx_num < b.transactions.size(); ++trx_num ) {
+                                const auto id = b.transactions[trx_num].id();
+                                pimpl->_callbacks.confirm( id, broadcast_transaction_synchronous_t( id, block_num, int32_t( trx_num ), false ), answers );
+                            }
                         }
-                    }
 
-                    /// The confirmed ones are gone by now, the rest of the expired never made it
-                    pimpl->_callbacks.expire( b.timestamp, [&]( const transaction_id_type& id ) {
-                        return broadcast_transaction_synchronous_t( id, block_num, -1, true );
-                    } );
+                        /// The confirmed ones are gone by now, the rest of the expired never made it
+                        pimpl->_callbacks.expire( b.timestamp, [&]( const transaction_id_type& id ) {
+                            return broadcast_transaction_synchronous_t( id, block_num, -1, true );
+                        }, answers );
+                    }
+                    impl::run( answers );
                 } FC_LOG_AND_RETHROW() }
         }
     }

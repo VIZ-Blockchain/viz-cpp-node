@@ -20,14 +20,27 @@ namespace {
         /// A request the node has accepted.
         callbacks::registration add(int id, int expiration, const std::string &who) {
             const auto r = add_pending(id, expiration, who);
-            cbs.accept(r);
+            accept(r);
             return r;
         }
+        /// What the owner does: collect under its lock, answer after releasing it.
+        void run(const callbacks::answers &answers) {
+            for (const auto &answer : answers) answer();
+        }
+        void accept(callbacks::registration r) {
+            callbacks::answers out;
+            cbs.accept(r, out);
+            run(out);
+        }
         void confirm(int id) {
-            cbs.confirm(id, "+");
+            callbacks::answers out;
+            cbs.confirm(id, "+", out);
+            run(out);
         }
         void expire(int now) {
-            cbs.expire(now, [](int) { return std::string("-"); });
+            callbacks::answers out;
+            cbs.expire(now, [](int) { return std::string("-"); }, out);
+            run(out);
         }
     };
 }
@@ -80,7 +93,7 @@ BOOST_FIXTURE_TEST_CASE(confirmation_before_acceptance_is_delivered_on_acceptanc
     confirm(7);
     BOOST_CHECK_EQUAL(log, "");
 
-    cbs.accept(r);
+    accept(r);
     BOOST_CHECK_EQUAL(log, "a+ ");
     BOOST_CHECK(cbs.empty());
 }
@@ -92,7 +105,7 @@ BOOST_FIXTURE_TEST_CASE(confirmation_before_rejection_is_never_delivered, fixtur
     BOOST_CHECK_EQUAL(log, "a+ ");
 
     cbs.remove(r);
-    cbs.accept(r);
+    accept(r);
     confirm(7);
     expire(101);
     BOOST_CHECK_EQUAL(log, "a+ ");
@@ -106,7 +119,7 @@ BOOST_FIXTURE_TEST_CASE(expiration_before_acceptance_waits_for_the_outcome_too, 
     expire(102);
     BOOST_CHECK_EQUAL(log, "");
 
-    cbs.accept(accepted);
+    accept(accepted);
     cbs.remove(rejected);
     BOOST_CHECK_EQUAL(log, "a- ");
     BOOST_CHECK(cbs.empty());
@@ -118,7 +131,26 @@ BOOST_FIXTURE_TEST_CASE(pending_registration_keeps_its_confirmation_past_expirat
     confirm(7);
     expire(101);
 
-    cbs.accept(r);
+    accept(r);
     BOOST_CHECK_EQUAL(log, "a+ ");
     BOOST_CHECK(cbs.empty());
+}
+
+// An answer may start the next request of a JSON-RPC batch, which registers here under the
+// owner's lock: the registry must hand the answers back instead of calling them.
+BOOST_FIXTURE_TEST_CASE(answers_are_handed_back_not_called, fixture) {
+    add(7, 100, "a");
+    const auto held = add_pending(8, 100, "b");
+    add(9, 50, "c");
+
+    callbacks::answers out;
+    cbs.confirm(7, "+", out);
+    cbs.confirm(8, "+", out);
+    cbs.accept(held, out);
+    cbs.expire(60, [](int) { return std::string("-"); }, out);
+    BOOST_CHECK_EQUAL(log, "");
+    BOOST_CHECK(cbs.empty());
+
+    run(out);
+    BOOST_CHECK_EQUAL(log, "a+ b+ c- ");
 }
