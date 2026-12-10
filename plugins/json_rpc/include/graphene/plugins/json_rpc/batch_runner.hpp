@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace graphene { namespace plugins { namespace json_rpc {
 
@@ -16,6 +17,16 @@ namespace graphene { namespace plugins { namespace json_rpc {
      * stack therefore stays flat for any batch size (the batch used to be a chain of
      * nested std::function copies, N frames deep and O(N^2) to build, with no size cap).
      */
+    /**
+     * A method that keeps answering after its first reply (a subscription). A batch element
+     * answers exactly once: inside a batch every later answer would re-send the whole batch
+     * reply, and the subscription would never see the disconnect that retires it. Such a
+     * method is refused inside a batch before it runs, so nothing is registered.
+     */
+    inline bool answers_more_than_once(const std::string &method) {
+        return method == "set_block_applied_callback";
+    }
+
     class batch_runner final : public std::enable_shared_from_this<batch_runner> {
     public:
         using dispatch_type = std::function<void(std::size_t index, std::function<void()> done)>;

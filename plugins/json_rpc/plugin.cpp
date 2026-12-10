@@ -219,7 +219,7 @@ namespace graphene {
                     return ret;
                 }
 
-                void rpc_jsonrpc(const fc::variant_object &request, msg_pack &msg) {
+                void rpc_jsonrpc(const fc::variant_object &request, msg_pack &msg, bool in_batch) {
                     // TODO: id is optional value or not?
                     if (request.contains("id")) {
                         msg.rpc_id(request["id"]);
@@ -247,6 +247,13 @@ namespace graphene {
                             call = process_params(method, request, msg);
                         } catch (const fc::assert_exception &e) {
                             return msg.error(JSON_RPC_PARSE_PARAMS_ERROR, e);
+                        }
+
+                        // Refused before the method runs, so no subscription is ever registered.
+                        if (in_batch && answers_more_than_once(msg.method)) {
+                            return msg.error(JSON_RPC_INVALID_REQUEST,
+                                             msg.method + " answers once per block and cannot be part of a batch; "
+                                             "send it as a single request");
                         }
 
                         try {
@@ -294,11 +301,11 @@ namespace graphene {
                     const fc::variant& data_;
                 };
 
-                void rpc(const fc::variant& data, msg_pack& msg) {
+                void rpc(const fc::variant& data, msg_pack& msg, bool in_batch = false) {
                     dump_rpc_time dump(data);
 
                     try {
-                        rpc_jsonrpc(data.get_object(), msg);
+                        rpc_jsonrpc(data.get_object(), msg, in_batch);
                     } catch (const fc::parse_error_exception& e) {
                         msg.error(JSON_RPC_INVALID_PARAMS, e);
                         dump.error("invalid params");
@@ -330,7 +337,7 @@ namespace graphene {
                                 done();
                             });
 
-                            this->rpc((*batch)[index], msg);
+                            this->rpc((*batch)[index], msg, true);
                         },
                         [response_handler, responses]{
                             response_handler(fc::json::to_string(*responses.get()));
