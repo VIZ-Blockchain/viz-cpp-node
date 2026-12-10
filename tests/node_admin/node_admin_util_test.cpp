@@ -226,6 +226,9 @@ BOOST_AUTO_TEST_CASE(config_values_are_normalized_and_bounded) {
     BOOST_CHECK(!normalize_config_value("webserver-stats-enabled", "maybe", v, why));
     BOOST_CHECK(why.find("boolean") != std::string::npos);
     BOOST_CHECK(!normalize_config_value("p2p-max-connections", "-1", v, why));
+    // validator_guard parses this one as uint32: "false" in config.ini stops the node at startup.
+    BOOST_CHECK(normalize_config_value("validator-guard-disable", "5", v, why));
+    BOOST_CHECK(!normalize_config_value("validator-guard-disable", "false", v, why));
     BOOST_CHECK(!normalize_config_value("p2p-max-connections", "10k", v, why));
     BOOST_CHECK(!normalize_config_value("p2p-max-connections", "0", v, why));
     BOOST_CHECK(why.find("between") != std::string::npos);
