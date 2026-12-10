@@ -228,7 +228,8 @@ inline const std::vector<config_spec> &config_allowlist() {
         {"webserver-stats-interval", config_type::unsigned_int, 1, 86400, true},
         {"validator-guard-enabled", config_type::boolean, 0, 0, true},
         {"validator-guard-interval", config_type::unsigned_int, 1, 3600, true},
-        {"validator-guard-disable", config_type::boolean, 0, 0, true},
+        // A count of consecutive own blocks (0 = off), not a switch: the plugin reads uint32.
+        {"validator-guard-disable", config_type::unsigned_int, 0, 1000000, true},
         {"validator-guard-disable-max", config_type::unsigned_int, 0, 1000, true},
         {"validator-guard-disable-on-shutdown", config_type::boolean, 0, 0, true},
         {"validator-guard-shutdown-grace", config_type::unsigned_int, 1, 3600, true},
