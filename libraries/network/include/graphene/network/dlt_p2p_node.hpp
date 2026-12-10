@@ -710,7 +710,9 @@ private:
     // applies them in order before the witness plugin is allowed to
     // produce new blocks.
     std::vector<graphene::protocol::signed_block> _paused_block_queue;
+    bool                            _paused_queue_draining = false;   // a drain owns the queue (p2p thread)
     void                            drain_paused_block_queue();
+    void                            requeue_paused_tail(std::vector<graphene::protocol::signed_block>& batch, size_t from);
 
     // True while queued blocks are being applied or a gap still
     // exists after draining.  The witness plugin checks this via
