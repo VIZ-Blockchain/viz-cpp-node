@@ -232,6 +232,7 @@ void dlt_p2p_node::start() {
                     fc::usleep(fc::seconds(5));
                     if (!_running) break;
                     periodic_task();
+                    publish_connection_count();   // catches transitions made off the read loops
                     consecutive_errors = 0;
                 } catch (const fc::exception& e) {
                     note_error(e.to_detail_string());
@@ -529,6 +530,7 @@ void dlt_p2p_node::handle_disconnect(peer_id peer, const std::string& reason, bo
              ("ep", state.endpoint)("reason", reason));
         _peer_states.erase(it);
         refresh_peer_lib_cache();  // a removed peer's LIB must stop counting
+        publish_connection_count();
         return;
     }
 
@@ -536,6 +538,7 @@ void dlt_p2p_node::handle_disconnect(peer_id peer, const std::string& reason, bo
     state.disconnected_since = fc::time_point::now();
     state.expected_next_block = 0;
     refresh_peer_lib_cache();      // a disconnected peer's LIB must stop counting
+    publish_connection_count();
 
     // Double backoff, cap at max (skip for non-DLT peers sending garbage)
     if (!skip_backoff_increase) {
@@ -4876,6 +4879,7 @@ void dlt_p2p_node::start_read_loop(peer_id peer) {
                 // left the TCP read cursor at an unknown offset —
                 // no recovery possible, disconnect immediately.
                 bool msg_ok = on_message(peer, msg);
+                publish_connection_count();   // hello, sync and ban change the count here
                 if (!msg_ok || !_running) {
                     disconnect_reason = "deserialization error";
                     break;

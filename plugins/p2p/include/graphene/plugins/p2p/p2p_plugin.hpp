@@ -104,11 +104,12 @@ namespace graphene {
                 void trigger_resync();
 
                 /**
-                 * Get the number of currently active P2P connections.
+                 * Get the number of currently active P2P connections, from any thread.
                  *
-                 * NOT thread-safe: it walks the peer map owned by the p2p thread. Call it
-                 * from the p2p thread (or a call serialized onto it); from any other thread
-                 * use get_connections_count_sync().
+                 * Reads the count the p2p thread publishes after each message, each
+                 * disconnect and each 5 s periodic tick: it never waits on the p2p thread,
+                 * and it may trail a transition by up to one tick. For an exact count use
+                 * get_connections_count_sync().
                  */
                 uint32_t get_connections_count() const;
 
