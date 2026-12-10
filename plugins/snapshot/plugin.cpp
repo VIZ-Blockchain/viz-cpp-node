@@ -296,57 +296,97 @@ void verify_index_cursor(graphene::chain::database& db, const char* name, const 
         ("dup", next == max_id ? std::string(" (it is exactly the highest id)") : std::string("")));
 }
 
-/// Every index the chain registers, for the two moments that can leave a cursor behind:
-/// after a snapshot import, and when an existing database is opened.
-void verify_all_index_cursors(graphene::chain::database& db, const char* when) {
-            verify_index_cursor<account_authority_index>(db, "account_authority", when);
-            verify_index_cursor<account_index>(db, "account", when);
-            verify_index_cursor<account_metadata_index>(db, "account_metadata", when);
-            verify_index_cursor<account_recovery_request_index>(db, "account_recovery_request", when);
-            verify_index_cursor<agent_permission_index>(db, "agent_permission", when);
-            verify_index_cursor<award_shares_expire_index>(db, "award_shares_expire", when);
-            verify_index_cursor<block_summary_index>(db, "block_summary", when);
-            verify_index_cursor<change_recovery_account_request_index>(db, "change_recovery_account_request", when);
-            verify_index_cursor<committee_request_index>(db, "committee_request", when);
-            verify_index_cursor<committee_vote_index>(db, "committee_vote", when);
-            verify_index_cursor<content_index>(db, "content", when);
-            verify_index_cursor<content_type_index>(db, "content_type", when);
-            verify_index_cursor<content_vote_index>(db, "content_vote", when);
-            verify_index_cursor<escrow_index>(db, "escrow", when);
-            verify_index_cursor<fix_vesting_delegation_index>(db, "fix_vesting_delegation", when);
-            verify_index_cursor<invite_index>(db, "invite", when);
-            verify_index_cursor<key_history_index>(db, "key_history", when);
-            verify_index_cursor<master_authority_history_index>(db, "master_authority_history", when);
-            verify_index_cursor<paid_subscribe_index>(db, "paid_subscribe", when);
-            verify_index_cursor<paid_subscription_index>(db, "paid_subscription", when);
-            verify_index_cursor<pm_bet_index>(db, "pm_bet", when);
-            verify_index_cursor<pm_commit_index>(db, "pm_commit", when);
-            verify_index_cursor<pm_creator_ban_index>(db, "pm_creator_ban", when);
-            verify_index_cursor<pm_deferred_claim_index>(db, "pm_deferred_claim", when);
-            verify_index_cursor<pm_dispute_index>(db, "pm_dispute", when);
-            verify_index_cursor<pm_dispute_vote_index>(db, "pm_dispute_vote", when);
-            verify_index_cursor<pm_lazy_allocation_index>(db, "pm_lazy_allocation", when);
-            verify_index_cursor<pm_lazy_deposit_index>(db, "pm_lazy_deposit", when);
-            verify_index_cursor<pm_lazy_pool_index>(db, "pm_lazy_pool", when);
-            verify_index_cursor<pm_lazy_withdraw_request_index>(db, "pm_lazy_withdraw_request", when);
-            verify_index_cursor<pm_leverage_position_index>(db, "pm_leverage_position", when);
-            verify_index_cursor<pm_liquidity_index>(db, "pm_liquidity", when);
-            verify_index_cursor<pm_market_index>(db, "pm_market", when);
-            verify_index_cursor<pm_market_meta_index>(db, "pm_market_meta", when);
-            verify_index_cursor<pm_oracle_index>(db, "pm_oracle", when);
-            verify_index_cursor<pm_outcome_index>(db, "pm_outcome", when);
-            verify_index_cursor<pm_settlement_index>(db, "pm_settlement", when);
-            verify_index_cursor<proposal_index>(db, "proposal", when);
-            verify_index_cursor<required_approval_index>(db, "required_approval", when);
-            verify_index_cursor<transaction_index>(db, "transaction", when);
-            verify_index_cursor<validator_confirmation_index>(db, "validator_confirmation", when);
-            verify_index_cursor<validator_index>(db, "validator", when);
-            verify_index_cursor<validator_penalty_expire_index>(db, "validator_penalty_expire", when);
-            verify_index_cursor<validator_vote_index>(db, "validator_vote", when);
-            verify_index_cursor<vesting_delegation_expiration_index>(db, "vesting_delegation_expiration", when);
-            verify_index_cursor<vesting_delegation_index>(db, "vesting_delegation", when);
-            verify_index_cursor<withdraw_vesting_route_index>(db, "withdraw_vesting_route", when);
+/// Every index the chain registers.
+template<typename Visitor>
+void for_each_chain_index(Visitor& v) {
+    v.template on_index<account_authority_index>("account_authority");
+    v.template on_index<account_index>("account");
+    v.template on_index<account_metadata_index>("account_metadata");
+    v.template on_index<account_recovery_request_index>("account_recovery_request");
+    v.template on_index<agent_permission_index>("agent_permission");
+    v.template on_index<award_shares_expire_index>("award_shares_expire");
+    v.template on_index<block_summary_index>("block_summary");
+    v.template on_index<change_recovery_account_request_index>("change_recovery_account_request");
+    v.template on_index<committee_request_index>("committee_request");
+    v.template on_index<committee_vote_index>("committee_vote");
+    v.template on_index<content_index>("content");
+    v.template on_index<content_type_index>("content_type");
+    v.template on_index<content_vote_index>("content_vote");
+    v.template on_index<escrow_index>("escrow");
+    v.template on_index<fix_vesting_delegation_index>("fix_vesting_delegation");
+    v.template on_index<invite_index>("invite");
+    v.template on_index<key_history_index>("key_history");
+    v.template on_index<master_authority_history_index>("master_authority_history");
+    v.template on_index<paid_subscribe_index>("paid_subscribe");
+    v.template on_index<paid_subscription_index>("paid_subscription");
+    v.template on_index<pm_bet_index>("pm_bet");
+    v.template on_index<pm_commit_index>("pm_commit");
+    v.template on_index<pm_creator_ban_index>("pm_creator_ban");
+    v.template on_index<pm_deferred_claim_index>("pm_deferred_claim");
+    v.template on_index<pm_dispute_index>("pm_dispute");
+    v.template on_index<pm_dispute_vote_index>("pm_dispute_vote");
+    v.template on_index<pm_lazy_allocation_index>("pm_lazy_allocation");
+    v.template on_index<pm_lazy_deposit_index>("pm_lazy_deposit");
+    v.template on_index<pm_lazy_pool_index>("pm_lazy_pool");
+    v.template on_index<pm_lazy_withdraw_request_index>("pm_lazy_withdraw_request");
+    v.template on_index<pm_leverage_position_index>("pm_leverage_position");
+    v.template on_index<pm_liquidity_index>("pm_liquidity");
+    v.template on_index<pm_market_index>("pm_market");
+    v.template on_index<pm_market_meta_index>("pm_market_meta");
+    v.template on_index<pm_oracle_index>("pm_oracle");
+    v.template on_index<pm_outcome_index>("pm_outcome");
+    v.template on_index<pm_settlement_index>("pm_settlement");
+    v.template on_index<proposal_index>("proposal");
+    v.template on_index<required_approval_index>("required_approval");
+    v.template on_index<transaction_index>("transaction");
+    v.template on_index<validator_confirmation_index>("validator_confirmation");
+    v.template on_index<validator_index>("validator");
+    v.template on_index<validator_penalty_expire_index>("validator_penalty_expire");
+    v.template on_index<validator_vote_index>("validator_vote");
+    v.template on_index<vesting_delegation_expiration_index>("vesting_delegation_expiration");
+    v.template on_index<vesting_delegation_index>("vesting_delegation");
+    v.template on_index<withdraw_vesting_route_index>("withdraw_vesting_route");
 }
+
+struct index_cursor_verifier {
+    graphene::chain::database& db;
+    const char* when;
+    template<typename IndexType> void on_index(const char* name) { verify_index_cursor<IndexType>(db, name, when); }
+};
+
+/// For the two moments that can leave a cursor behind: after a snapshot import, and when an
+/// existing database is opened.
+void verify_all_index_cursors(graphene::chain::database& db, const char* when) {
+    index_cursor_verifier v{db, when};
+    for_each_chain_index(v);
+}
+
+// The cursors travel in the snapshot too. Import can only rebuild a cursor as "highest stored
+// id + 1", and that is lower than the real one whenever the newest objects of an index were
+// removed before the snapshot (a finalized prediction market and its bets are). The next
+// create() then hands out an id the rest of the network has already used up, and operations
+// that address an object by its id (pm_*: market_id, bet_id, ...) mean a different object
+// on the imported node than on a replayed one.
+struct index_cursor_exporter {
+    graphene::chain::database& db;
+    fc::mutable_variant_object out;
+    template<typename IndexType> void on_index(const char* name) {
+        if (db.has_index<IndexType>())
+            out(name, int64_t(db.get_index<IndexType>().next_id()._id));
+    }
+};
+
+/// A snapshot written before the cursors were exported has no entry: the cursor stays where
+/// the import left it. A value at or below a stored id is refused by verify_all_index_cursors.
+struct index_cursor_restorer {
+    graphene::chain::database& db;
+    const fc::variant_object& cursors;
+    template<typename IndexType> void on_index(const char* name) {
+        if (!db.has_index<IndexType>() || !cursors.contains(name)) return;
+        db.get_mutable_index<IndexType>().set_next_id(
+            typename IndexType::value_type::id_type(cursors[name].as_int64()));
+    }
+};
 
 /// Path of the on-disk marker that says "the state was cleared and the import did not finish".
 inline fc::path partial_state_marker() {
@@ -1739,6 +1779,12 @@ fc::mutable_variant_object snapshot_plugin::plugin_impl::serialize_state() {
 
     #undef EXPORT_INDEX
 
+    {
+        detail::index_cursor_exporter cursors{db, {}};
+        detail::for_each_chain_index(cursors);
+        state("index_next_id", fc::variant_object(cursors.out));
+    }
+
     return state;
 }
 
@@ -2961,6 +3007,16 @@ void snapshot_plugin::plugin_impl::load_snapshot(const fc::path& input_path) {
             ilog(CLOG_ORANGE "Snapshot completeness checks passed (${a} accounts, ${w} validators)" CLOG_RESET,
                  ("a", db.get_index<account_index>().indices().size())
                  ("w", db.get_index<validator_index>().indices().size()));
+        }
+
+        if (state.contains("index_next_id") && state["index_next_id"].is_object()) {
+            const auto cursors = state["index_next_id"].get_object();
+            detail::index_cursor_restorer restore{db, cursors};
+            detail::for_each_chain_index(restore);
+        } else {
+            wlog("Snapshot carries no index cursors (written by an older node): ids of objects "
+                 "created from here on may differ from the network's where the newest objects "
+                 "of an index had been removed before the snapshot");
         }
 
         // Cursor integrity: after this import every index must be able to hand out ids that

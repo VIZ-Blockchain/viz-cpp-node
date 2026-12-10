@@ -46,6 +46,8 @@ MUTATION_FILE = {
     'no-quit-on-partial-state': 'snapshot_cpp',
     'no-cursor-check-at-startup': 'snapshot_cpp',
     'no-cursor-check-after-import': 'snapshot_cpp',
+    'cursors-not-exported': 'snapshot_cpp',
+    'cursors-not-restored': 'snapshot_cpp',
     'callback-not-registered': 'snapshot_cpp',
     'forced-does-not-start-thread': 'snapshot_cpp',
     'no-forced-bypass-of-timeout': 'snapshot_cpp',
@@ -63,6 +65,8 @@ MUTATIONS = {
     'no-cursor-check-at-startup': [('detail::verify_all_index_cursors(my->db, "on startup");', '')],
     'no-cursor-check-after-import': [
         ('detail::verify_all_index_cursors(db, "after snapshot import");', '')],
+    'cursors-not-exported': [('state("index_next_id", fc::variant_object(cursors.out));', '')],
+    'cursors-not-restored': [('detail::for_each_chain_index(restore);', '')],
     'callback-not-registered': [('chain_plug.snapshot_force_recovery_callback = [this]() {', 'auto unused = [this]() {')],
     'forced-does-not-start-thread': None,  # callable, see below
     'no-forced-bypass-of-timeout': [('elapsed > timeout || forced', 'elapsed > timeout')],
@@ -247,6 +251,17 @@ def wiring_problems(**files):
         problems.append('load_snapshot() does not verify the cursors after the import: a snapshot '
                         'whose ids are not strictly ascending leaves next_id behind max(id) and the '
                         'next create() collides or overwrites an imported object')
+
+    # The cursors themselves travel in the snapshot: rebuilt as max(id)+1 they fall behind the
+    # network's wherever the newest objects of an index were removed before the snapshot.
+    if 'fc::variant_object(cursors.out)' not in _masked(files['snapshot_cpp']):
+        problems.append('serialize_state() does not export the index cursors: an imported node '
+                        'hands out ids the network has already used and pm_* operations that '
+                        'name an object by id address a different one')
+    restore_at = import_masked.find('for_each_chain_index(restore)')
+    if restore_at < 0 or restore_at > import_masked.find('verify_all_index_cursors(db, '):
+        problems.append('load_snapshot() does not restore the exported index cursors before it '
+                        'verifies them')
 
     # --- 3a. The chain plugin carries the callback ------------------------------------
     chain_hpp = _masked(files['chain_plugin_hpp'])
