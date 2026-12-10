@@ -111,6 +111,8 @@ struct validator_guard_plugin::impl {
     void send_validator_disable(const std::string& validator_name,
                               const graphene::chain::validator_object& obj,
                               const validator_info& config);
+    void post_local_apply(const std::string& validator_name,
+                          const graphene::chain::signed_transaction& tx);
 
     // Graceful-shutdown handler: nulls the signing key of every configured
     // validator that is still enabled on-chain and keeps re-broadcasting the
@@ -135,6 +137,28 @@ struct validator_guard_plugin::impl {
 // ─── check_and_restore ───────────────────────────────────────────────────────
 // Checks all monitored validators and restores signing keys when needed.
 // Returns true if the node is in sync and the full check was performed.
+void validator_guard_plugin::impl::post_local_apply(
+        const std::string& validator_name, const graphene::chain::signed_transaction& tx) {
+    try {
+        auto& database = db();
+        auto pending_tx = tx;
+        boost::asio::post(appbase::app().get_io_service(),
+            [&database, pending_tx]() {
+                try {
+                    auto skip = database.validate_transaction(
+                        pending_tx, graphene::chain::database::skip_apply_transaction);
+                    database.push_transaction(pending_tx, skip);
+                } catch (const fc::exception& e) {
+                    elog("validator_guard: local apply of validator_update FAILED: ${e}",
+                         ("e", e.to_detail_string()));
+                }
+            });
+    } catch (const fc::exception& e) {
+        elog("validator_guard: could not schedule local apply for '${w}': ${e}",
+             ("w", validator_name)("e", e.to_detail_string()));
+    }
+}
+
 bool validator_guard_plugin::impl::check_and_restore_internal() {
     auto& database = db();
 
@@ -353,24 +377,7 @@ void validator_guard_plugin::impl::send_validator_update(
         // testnet 2026-11-09 17:54:32 showed exactly that:
         //   local apply of validator_update FAILED: Unable to acquire WRITE lock ... wait_ms=2000
         // Posting our own task and pushing directly avoids both the inline wait and the deadlock.
-        try {
-            auto& database = db();
-            auto pending_tx = tx;
-            boost::asio::post(appbase::app().get_io_service(),
-                [&database, pending_tx]() {
-                    try {
-                        auto skip = database.validate_transaction(
-                            pending_tx, graphene::chain::database::skip_apply_transaction);
-                        database.push_transaction(pending_tx, skip);
-                    } catch (const fc::exception& e) {
-                        elog("validator_guard: local apply of validator_update FAILED: ${e}",
-                             ("e", e.to_detail_string()));
-                    }
-                });
-        } catch (const fc::exception& e) {
-            elog("validator_guard: could not schedule local apply for '${w}': ${e}",
-                 ("w", validator_name)("e", e.to_detail_string()));
-        }
+        post_local_apply(validator_name, tx);
 
         p2p_.broadcast_transaction(tx);
 
@@ -421,6 +428,11 @@ void validator_guard_plugin::impl::send_validator_disable(
 
         ilog("validator_guard: broadcasting validator_update [ID: ${id}] for '${w}' — DISABLING (setting key to null)",
              ("id", tx_id)("w", validator_name));
+
+        // The streak that triggers this is the mark of a node alone on its own fork, where a
+        // broadcast reaches nobody who builds on our head: without the local apply the key
+        // stays on OUR chain and this node keeps signing.
+        post_local_apply(validator_name, tx);
 
         p2p_.broadcast_transaction(tx);
 
@@ -1054,8 +1066,11 @@ void validator_guard_plugin::plugin_initialize(
                          ("w", name)("k", sign_priv->get_public_key()));
 
                 } catch (const fc::exception& e) {
-                    elog("validator_guard: failed to parse validator entry '${entry}': ${e}",
-                         ("entry", entry)("e", e.to_detail_string()));
+                    // Neither the entry nor the exception text is logged: both carry the WIFs
+                    // (a JSON parse error quotes its input).
+                    elog("validator_guard: validator-guard-validator entry #${i} is not "
+                         "[\"name\", \"signing_wif\", \"active_wif\"] with two valid WIFs — ignored",
+                         ("i", uint64_t(&entry - &entries[0]) + 1));
                 }
             }
         }
