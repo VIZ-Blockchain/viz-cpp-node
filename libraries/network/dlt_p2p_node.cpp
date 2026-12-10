@@ -416,13 +416,16 @@ void dlt_p2p_node::connect_to_peer(const fc::ip::endpoint& ep) {
     if (_thread) {
         _thread->async([this, pid, ep]() {
             // Re-lookup state — the map may have rehashed since we started.
-            auto it = _peer_states.find(pid);
-            if (it == _peer_states.end()) return;
-            auto& state = it->second;
+            if (_peer_states.find(pid) == _peer_states.end()) return;
 
             try {
                 auto sock = std::make_shared<fc::tcp_socket>();
                 sock->connect_to(ep);
+                // connect_to yields for as long as the dial takes; the entry may have been
+                // erased meanwhile (lifecycle timeout, then the peer-state cap).
+                auto it = _peer_states.find(pid);
+                if (it == _peer_states.end()) return;
+                auto& state = it->second;
                 _connections[pid] = sock;
 
                 state.lifecycle_state = DLT_PEER_LIFECYCLE_HANDSHAKING;
@@ -459,6 +462,9 @@ void dlt_p2p_node::connect_to_peer(const fc::ip::endpoint& ep) {
                     dlog(DLT_LOG_DGRAY "Connect to ${ep} failed: ${w}" DLT_LOG_RESET, ("ep", ep)("w", e.what()));
                 else
                     wlog("Failed to connect to ${ep}: ${e}", ("ep", ep)("e", e.to_detail_string()));
+                auto it = _peer_states.find(pid);
+                if (it == _peer_states.end()) return;
+                auto& state = it->second;
                 state.lifecycle_state = DLT_PEER_LIFECYCLE_DISCONNECTED;
                 state.disconnected_since = fc::time_point::now();
                 state.next_reconnect_attempt = fc::time_point::now() + fc::seconds(30);
@@ -1537,7 +1543,13 @@ void dlt_p2p_node::on_dlt_get_block_range(peer_id peer, const dlt_get_block_rang
     uint32_t budget = (MAX_MESSAGE_SIZE > REPLY_SIZE_HEADROOM)
                      ? MAX_MESSAGE_SIZE - REPLY_SIZE_HEADROOM : MAX_MESSAGE_SIZE;
 
-    for (uint32_t n = req.start_block_num; n <= req.end_block_num && n <= our_latest; ++n) {
+    // The peer names the range. Unbounded, {1, UINT32_MAX} walked every height up to our
+    // head on the p2p thread without yielding. Requesters ask for at most 200 blocks.
+    const uint64_t first = std::max(req.start_block_num, _delegate->get_dlt_earliest_block());
+    const uint64_t last = std::min<uint64_t>({req.end_block_num, our_latest, first + 200 - 1});
+
+    for (uint64_t i = first; i <= last; ++i) {
+        const uint32_t n = static_cast<uint32_t>(i);
         auto block = _delegate->read_block_by_num(n);
         if (block.valid()) {
             // The head may reorganize between reads; never splice branches.
@@ -2130,8 +2142,18 @@ void dlt_p2p_node::on_dlt_peer_exchange_request(peer_id peer, const dlt_peer_exc
 
 void dlt_p2p_node::on_dlt_peer_exchange_reply(peer_id peer, const dlt_peer_exchange_reply& reply) {
     if (_isolated_peers) return;
+    // Only an answer to our own request, and no more entries than we would send ourselves:
+    // every new endpoint below is remembered and dialed, so an unsolicited 2 MB reply was
+    // ~50k connect attempts to addresses of the sender's choice.
+    auto sender = _peer_states.find(peer);
+    // Dropped without a strike: two of our requests may cross one reply.
+    if (sender == _peer_states.end() || !sender->second.peer_exchange_reply_pending) return;
+    sender->second.peer_exchange_reply_pending = false;
+
     auto now = fc::time_point::now();
+    uint32_t taken = 0;
     for (auto& info : reply.peers) {
+        if (taken++ >= _peer_exchange_max_per_reply) break;
         // Filter out self by node_id (NAT-aware: same public IP, different node)
         if (info.node_id == _node_id) continue;
 
@@ -4268,6 +4290,7 @@ void dlt_p2p_node::periodic_peer_exchange() {
     auto cs_it = _peer_states.find(chosen);
     if (cs_it != _peer_states.end()) {
         cs_it->second.record_peer_exchange_request_sent();
+        cs_it->second.peer_exchange_reply_pending = true;
     }
 
     send_message(chosen, message(dlt_peer_exchange_request()));
