@@ -13,6 +13,7 @@
 #include <boost/range/iterator_range.hpp>
 #include <boost/algorithm/string.hpp>
 #include <memory>
+#include <mutex>
 #include <graphene/plugins/json_rpc/plugin.hpp>
 
 #define GET_REQUIRED_FEES_MAX_RECURSION 4
@@ -53,14 +54,16 @@ struct block_applied_callback_info {
     void connect(
         boost::signals2::signal<void(const signed_block &), graphene::chain::applied_block_timing_combiner> &sig,
         cont &free_cont,
+        std::mutex &mutex,
         block_applied_callback cb
     ) {
         callback = cb;
 
-        connection = sig.connect([this, &free_cont](const signed_block &block) {
+        connection = sig.connect([this, &free_cont, &mutex](const signed_block &block) {
             try {
                 this->callback(fc::variant(block));
             } catch (...) {
+                std::lock_guard<std::mutex> guard(mutex);
                 free_cont.push_back(*this->it);
                 this->connection.disconnect();
             }
@@ -146,6 +149,9 @@ public:
         return _db;
     }
 
+    // Subscriptions arrive from the webserver pool (under a shared read lock, so in
+    // parallel); the applied_block thread retires them.
+    std::mutex block_applied_callback_mutex;
     block_applied_callback_info::cont active_block_applied_callback;
     block_applied_callback_info::cont free_block_applied_callback;
 
@@ -322,13 +328,18 @@ DEFINE_API(plugin, set_block_applied_callback) {
 void plugin::api_impl::set_block_applied_callback(std::function<void(const variant &block_header)> callback) {
     auto info_ptr = std::make_shared<block_applied_callback_info>();
 
-    active_block_applied_callback.push_back(info_ptr);
-    info_ptr->it = std::prev(active_block_applied_callback.end());
+    {
+        std::lock_guard<std::mutex> guard(block_applied_callback_mutex);
+        active_block_applied_callback.push_back(info_ptr);
+        info_ptr->it = std::prev(active_block_applied_callback.end());
+    }
 
-    info_ptr->connect(database().applied_block, free_block_applied_callback, callback);
+    info_ptr->connect(database().applied_block, free_block_applied_callback,
+                      block_applied_callback_mutex, callback);
 }
 
 void plugin::api_impl::clear_block_applied_callback() {
+    std::lock_guard<std::mutex> guard(block_applied_callback_mutex);
     for (auto &info: free_block_applied_callback) {
         active_block_applied_callback.erase(info->it);
     }
