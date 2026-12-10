@@ -2961,18 +2961,24 @@ void dlt_p2p_node::pause_block_processing() {
 void dlt_p2p_node::drain_paused_block_queue() {
     if (_paused_block_queue.empty()) return;
 
+    // Each drain takes its own batch. The resume fiber and the periodic task both call
+    // this, and call_accept_block yields: sharing the member vector, the second drain
+    // sorted it under the first one's loop and whichever finished first cleared it.
+    std::vector<graphene::protocol::signed_block> batch;
+    batch.swap(_paused_block_queue);
+
     // Sort by block number so blocks are applied in chain order.
     // They may arrive out of order from multiple peers.
-    std::sort(_paused_block_queue.begin(), _paused_block_queue.end(),
+    std::sort(batch.begin(), batch.end(),
         [](const graphene::protocol::signed_block& a,
            const graphene::protocol::signed_block& b) {
             return a.block_num() < b.block_num();
         });
 
     ilog(DLT_LOG_GREEN "Draining ${n} queued blocks from pause" DLT_LOG_RESET,
-         ("n", _paused_block_queue.size()));
+         ("n", batch.size()));
 
-    for (auto& block : _paused_block_queue) {
+    for (auto& block : batch) {
         if (_block_processing_paused) break; // re-paused during drain
 
         dlt_block_accept_result result;
@@ -2995,8 +3001,6 @@ void dlt_p2p_node::drain_paused_block_queue() {
             on_block_applied(block, /*caused_fork_switch=*/false);
         }
     }
-
-    _paused_block_queue.clear();
 }
 
 void dlt_p2p_node::run_resume_on_p2p_thread() {
