@@ -24,7 +24,8 @@ namespace graphene {
             struct network_broadcast_api_plugin::impl final {
             public:
                 impl() : _p2p(appbase::app().get_plugin<p2p::p2p_plugin>()),
-                         _chain(appbase::app().get_plugin<chain::plugin>()) {
+                         _chain(appbase::app().get_plugin<chain::plugin>()),
+                         _json_rpc(appbase::app().get_plugin<json_rpc::plugin>()) {
                 }
 
                 void accept_and_relay(const signed_transaction &trx) {
@@ -90,6 +91,7 @@ namespace graphene {
 
                 p2p::p2p_plugin &_p2p;
                 chain::plugin &_chain;
+                json_rpc::plugin &_json_rpc;
                 callbacks _callbacks;
                 boost::mutex _mtx;
             };
@@ -213,7 +215,19 @@ namespace graphene {
                             return broadcast_transaction_synchronous_t( id, block_num, -1, true );
                         }, answers );
                     }
-                    impl::run( answers );
+                    // Not here: applied_block is emitted under the chain read lock, and an answer
+                    // may continue a batch whose next request (a broadcast) needs the write lock.
+                    if( !answers.empty() ) {
+                        pimpl->_json_rpc.post( [answers = std::move( answers )] {
+                            try {
+                                impl::run( answers );
+                            } catch( const fc::exception& e ) {
+                                elog( "confirmation answer failed: ${e}", ("e", e.to_detail_string()) );
+                            } catch( const std::exception& e ) {
+                                elog( "confirmation answer failed: ${e}", ("e", e.what()) );
+                            }
+                        } );
+                    }
                 } FC_LOG_AND_RETHROW() }
         }
     }
