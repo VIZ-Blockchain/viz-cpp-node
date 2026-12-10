@@ -111,6 +111,8 @@ struct validator_guard_plugin::impl {
     void send_validator_disable(const std::string& validator_name,
                               const graphene::chain::validator_object& obj,
                               const validator_info& config);
+    void post_local_apply(const std::string& validator_name,
+                          const graphene::chain::signed_transaction& tx);
 
     // Graceful-shutdown handler: nulls the signing key of every configured
     // validator that is still enabled on-chain and keeps re-broadcasting the
@@ -131,6 +133,33 @@ struct validator_guard_plugin::impl {
     graphene::plugins::chain::plugin&   chain_;
     graphene::plugins::p2p::p2p_plugin& p2p_;
 };
+
+// ─── post_local_apply ───────────────────────────────────────────────────────────
+// Pushes our own validator_update into our own chain's pending state (see the comment
+// in send_validator_update for why it is posted and not called inline).
+void validator_guard_plugin::impl::post_local_apply(
+        const std::string& validator_name, const graphene::chain::signed_transaction& tx) {
+    try {
+        auto& database = db();
+        auto pending_tx = tx;
+        boost::asio::post(appbase::app().get_io_service(),
+            [&database, pending_tx]() {
+                try {
+                    auto skip = database.validate_transaction(
+                        pending_tx, graphene::chain::database::skip_apply_transaction);
+                    database.push_transaction(pending_tx, skip);
+                } catch (const fc::exception& e) {
+                    // Not retried from here: a restore is re-sent by the next check cycle, a
+                    // disable by our next own block while the key is still set on our chain.
+                    elog("validator_guard: local apply of validator_update FAILED: ${e}",
+                         ("e", e.to_detail_string()));
+                }
+            });
+    } catch (const fc::exception& e) {
+        elog("validator_guard: could not schedule local apply for '${w}': ${e}",
+             ("w", validator_name)("e", e.to_detail_string()));
+    }
+}
 
 // ─── check_and_restore ───────────────────────────────────────────────────────
 // Checks all monitored validators and restores signing keys when needed.
@@ -353,24 +382,7 @@ void validator_guard_plugin::impl::send_validator_update(
         // testnet 2026-11-09 17:54:32 showed exactly that:
         //   local apply of validator_update FAILED: Unable to acquire WRITE lock ... wait_ms=2000
         // Posting our own task and pushing directly avoids both the inline wait and the deadlock.
-        try {
-            auto& database = db();
-            auto pending_tx = tx;
-            boost::asio::post(appbase::app().get_io_service(),
-                [&database, pending_tx]() {
-                    try {
-                        auto skip = database.validate_transaction(
-                            pending_tx, graphene::chain::database::skip_apply_transaction);
-                        database.push_transaction(pending_tx, skip);
-                    } catch (const fc::exception& e) {
-                        elog("validator_guard: local apply of validator_update FAILED: ${e}",
-                             ("e", e.to_detail_string()));
-                    }
-                });
-        } catch (const fc::exception& e) {
-            elog("validator_guard: could not schedule local apply for '${w}': ${e}",
-                 ("w", validator_name)("e", e.to_detail_string()));
-        }
+        post_local_apply(validator_name, tx);
 
         p2p_.broadcast_transaction(tx);
 
@@ -422,11 +434,18 @@ void validator_guard_plugin::impl::send_validator_disable(
         ilog("validator_guard: broadcasting validator_update [ID: ${id}] for '${w}' — DISABLING (setting key to null)",
              ("id", tx_id)("w", validator_name));
 
+        // The streak that triggers this is the mark of a node alone on its own fork, where a
+        // broadcast reaches nobody who builds on our head: without the local apply the key
+        // stays on OUR chain and this node keeps signing.
+        post_local_apply(validator_name, tx);
+
         p2p_.broadcast_transaction(tx);
 
-        // Mark this validator as auto-disabled so we don't auto-restore it
-        _auto_disabled_validators.insert(validator_name);
-        _auto_disable_count[validator_name]++;
+        // Mark this validator as auto-disabled so we don't auto-restore it. A re-send (the
+        // key was still set on our chain at our next block) is the same disable: not counted.
+        if (_auto_disabled_validators.insert(validator_name).second) {
+            _auto_disable_count[validator_name]++;
+        }
 
         const uint32_t cnt = _auto_disable_count[validator_name];
         if (_auto_disable_max > 0 && cnt >= _auto_disable_max) {
@@ -1158,22 +1177,22 @@ void validator_guard_plugin::plugin_startup() {
             const uint32_t count = pimpl->_consecutive_blocks[producer];
 
             if (count >= pimpl->_disable_threshold) {
-                // Already auto-disabled? Skip repeated broadcasts
-                if (!pimpl->_auto_disabled_validators.count(producer)) {
+                static const graphene::protocol::public_key_type null_key;
+                const auto& idx = pimpl->db()
+                    .get_index<graphene::chain::validator_index>()
+                    .indices()
+                    .get<graphene::chain::by_name>();
+                auto itr = idx.find(producer);
+                // Sent once, and again on each further own block while the key is still set on
+                // OUR chain: the local write is posted and can fail (write-lock timeout, the tx
+                // rejected), and a block we signed after it proves the key is still live.
+                if (itr != idx.end() && (!pimpl->_auto_disabled_validators.count(producer)
+                                         || itr->signing_key != null_key)) {
                     wlog("validator_guard: validator '${w}' produced ${c} consecutive blocks (potential local fork) — "
                          "auto-disabling (threshold=${t})",
                          ("w", producer)("c", count)("t", pimpl->_disable_threshold));
-
-                    // Look up the validator object and send disable transaction
-                    const auto& idx = pimpl->db()
-                        .get_index<graphene::chain::validator_index>()
-                        .indices()
-                        .get<graphene::chain::by_name>();
-                    auto itr = idx.find(producer);
-                    if (itr != idx.end()) {
-                        const auto& config = pimpl->_validator_configs.at(producer);
-                        pimpl->send_validator_disable(producer, *itr, config);
-                    }
+                    const auto& config = pimpl->_validator_configs.at(producer);
+                    pimpl->send_validator_disable(producer, *itr, config);
                 }
             }
         }
