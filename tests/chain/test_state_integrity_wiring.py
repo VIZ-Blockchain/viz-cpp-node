@@ -48,6 +48,7 @@ MUTATION_FILE = {
     'no-cursor-check-after-import': 'snapshot_cpp',
     'cursors-not-exported': 'snapshot_cpp',
     'cursors-not-restored': 'snapshot_cpp',
+    'incomplete-cursor-map-accepted': 'snapshot_cpp',
     'callback-not-registered': 'snapshot_cpp',
     'forced-does-not-start-thread': 'snapshot_cpp',
     'no-forced-bypass-of-timeout': 'snapshot_cpp',
@@ -67,6 +68,7 @@ MUTATIONS = {
         ('detail::verify_all_index_cursors(db, "after snapshot import");', '')],
     'cursors-not-exported': [('state("index_next_id", fc::variant_object(cursors.out));', '')],
     'cursors-not-restored': [('detail::for_each_chain_index(restore);', '')],
+    'incomplete-cursor-map-accepted': [('FC_ASSERT(restore.missing.empty(),', 'FC_ASSERT(true ||')],
     'callback-not-registered': [('chain_plug.snapshot_force_recovery_callback = [this]() {', 'auto unused = [this]() {')],
     'forced-does-not-start-thread': None,  # callable, see below
     'no-forced-bypass-of-timeout': [('elapsed > timeout || forced', 'elapsed > timeout')],
@@ -262,6 +264,11 @@ def wiring_problems(**files):
     if restore_at < 0 or restore_at > import_masked.find('verify_all_index_cursors(db, '):
         problems.append('load_snapshot() does not restore the exported index cursors before it '
                         'verifies them')
+    # A map that is present but lacks an index holding objects is refused, not read as the old
+    # format: that index's cursor would silently fall back to max(id)+1.
+    if not re.search(r'FC_ASSERT\(\s*restore\.missing\.empty\(\)', import_masked):
+        problems.append('load_snapshot() accepts an incomplete cursor map: an index with objects '
+                        'but no entry keeps a max(id)+1 cursor without a word')
 
     # --- 3a. The chain plugin carries the callback ------------------------------------
     chain_hpp = _masked(files['chain_plugin_hpp'])
