@@ -4590,11 +4590,14 @@ void snapshot_plugin::plugin_impl::handle_connection(fc::tcp_socket& sock, fc::t
                 std::ifstream chunk_in(serve_path, std::ios::binary);
                 FC_ASSERT(chunk_in.is_open(), "Failed to open snapshot for serving");
 
+                // The client names both numbers. An offset past the end used to wrap the
+                // subtraction below, and the size had no cap: one request cost ~4 GB here.
+                // Clients ask for 1 MB and advance by what they receive.
+                FC_ASSERT(req.offset <= file_size, "Snapshot chunk offset ${o} is past the end (${s})",
+                          ("o", req.offset)("s", file_size));
                 chunk_in.seekg(req.offset, std::ios::beg);
-                uint32_t to_read = req.chunk_size;
-                if (req.offset + to_read > file_size) {
-                    to_read = static_cast<uint32_t>(file_size - req.offset);
-                }
+                const uint32_t to_read = static_cast<uint32_t>(std::min<uint64_t>(
+                    {req.chunk_size, uint64_t(1048576), file_size - req.offset}));
 
                 snapshot_data_reply_data reply_data;
                 reply_data.offset = req.offset;
