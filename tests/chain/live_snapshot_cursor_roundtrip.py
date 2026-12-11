@@ -21,10 +21,17 @@ the importer's handling of the format variants, on copies of A's snapshot:
   partial  the entry of an index that holds objects removed: the import is refused.
   empty    the entry of an index without objects removed: refused as well. An empty index
            still has a cursor (here 1), and the map of this format names every chain index.
-  meta     the entry of pm_market_meta removed: imports. That index belongs to an optional
-           plugin, so an exporter without the plugin has no entry for it.
+  meta     A's snapshot as it is, imported by a node that runs prediction_market_api: A does
+           not, so its map has no pm_market_meta entry, and the import must still go through.
 
-Not run in CI: CI starts no node. Takes a few minutes (blocks, then four imports).
+Prediction markets: A waits for the PM hardfork (the testnet activates one hardfork after
+another, about 200 blocks), registers an oracle and creates two markets, so the snapshot
+carries pm_* objects. After the comparison B (imported) and C (replayed) each produce
+blocks and create one more market; the id it gets must be the same on both. No market is
+deleted here: a finalized market is collected only after pm_closed_market_retention_sec
+(5 days by default), so "newest object deleted" is exercised on withdraw_vesting_route.
+
+Not run in CI: CI starts no node. Takes about ten minutes (blocks, then the imports).
 
 Run:
   python3 tests/chain/live_snapshot_cursor_roundtrip.py \\
@@ -64,9 +71,9 @@ appenders=stderr
 '''
 
 
-def write_config(d, produce):
+def write_config(d, produce, plugins=''):
     producer = 'validator = "committee"\nprivate-key = %s' % COMMITTEE_WIF if produce else ''
-    (d / 'config.ini').write_text(BASE.format(http=HTTP, ws=WS, extra='validator' if produce else '',
+    (d / 'config.ini').write_text(BASE.format(http=HTTP, ws=WS, extra=('validator ' if produce else '') + plugins,
                                               producer=producer))
 
 
@@ -75,6 +82,24 @@ def rpc(method, params):
     body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'call', 'params': [api, name, params]}).encode()
     with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:%d' % HTTP, data=body), timeout=10) as r:
         return json.loads(r.read())['result']
+
+
+def wallet(cli_wallet, d, cmds, timeout=900):
+    """cli_wallet in d with these commands; returns its output and how many reached a block."""
+    first = not (d / 'wallet.json').exists()
+    cmds = (['set_password pw', 'unlock pw', 'import_key ' + VIZ_WIF] if first else ['unlock pw']) + cmds
+    out = subprocess.run([str(Path(cli_wallet).resolve()), '-s', 'ws://127.0.0.1:%d' % WS,
+                          '-w', str(d / 'wallet.json'), '-C', ' && '.join(cmds)],
+                         capture_output=True, text=True, timeout=timeout, cwd=d)
+    with open(d / 'wallet.log', 'a') as log:
+        log.write(out.stdout + out.stderr)
+    return out.stdout.count('"block_num\\": ')
+
+
+def create_market(title):
+    stamp = lambda hours: time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(time.time() + hours * 3600))
+    return ('pm_create_market viz viz 0 ["yes","no"] "%s" 0 "0.000 VIZ" 0 0 "100.000 VIZ" 0 "%s" "%s" 0 "" true'
+            % (title, stamp(1), stamp(2)))
 
 
 def run_once(vizd, d, *extra, expect_ok=True):
@@ -127,20 +152,25 @@ def main():
             except Exception:
                 pass
             time.sleep(1)
-        cmds = ['set_password pw', 'unlock pw', 'import_key ' + VIZ_WIF,
-                'transfer_to_vesting viz viz "1000.000 VIZ" true',
-                'set_withdraw_vesting_route viz committee 30 false true',
-                'set_withdraw_vesting_route viz anonymous 30 false true',
-                'set_withdraw_vesting_route viz anonymous 0 false true',          # newest route removed
-                'delegate_vesting_shares viz committee "10.000000 SHARES" true',
-                'delegate_vesting_shares viz committee "0.000000 SHARES" true']    # delegation index empties
-        out = subprocess.run([str(Path(args.cli_wallet).resolve()), '-s', 'ws://127.0.0.1:%d' % WS,
-                              '-w', str(a / 'wallet.json'), '-C', ' && '.join(cmds)],
-                             capture_output=True, text=True, timeout=900, cwd=a)
-        (a / 'wallet.log').write_text(out.stdout + out.stderr)
-        included = out.stdout.count('"block_num\\": ')
+        included = wallet(args.cli_wallet, a, [
+            'transfer_to_vesting viz viz "1000.000 VIZ" true',
+            'set_withdraw_vesting_route viz committee 30 false true',
+            'set_withdraw_vesting_route viz anonymous 30 false true',
+            'set_withdraw_vesting_route viz anonymous 0 false true',          # newest route removed
+            'delegate_vesting_shares viz committee "10.000000 SHARES" true',
+            'delegate_vesting_shares viz committee "0.000000 SHARES" true'])    # delegation index empties
         if included != 6:
             sys.exit('FAIL: %d of 6 operations reached a block, see %s' % (included, a / 'wallet.log'))
+        for _ in range(600):   # HF14 (4.0.0) enables the pm_* operations
+            if int(rpc('database_api.get_hardfork_version', []).split('.')[0]) >= 4:
+                break
+            time.sleep(1)
+        else:
+            sys.exit('FAIL: A did not reach the prediction-market hardfork')
+        included = wallet(args.cli_wallet, a, ['pm_oracle_register viz "5000.000 VIZ" 0 "0.000 VIZ" "" "" "" false true',
+                                               create_market('m0'), create_market('m1')])
+        if included != 3:
+            sys.exit('FAIL: %d of 3 prediction-market operations reached a block, see %s' % (included, a / 'wallet.log'))
     finally:
         node.send_signal(signal.SIGINT)
         node.wait(timeout=120)
@@ -174,14 +204,14 @@ def main():
         cur_c[k] = cur_a[k]
 
     # --- B: import, then export at the same head --------------------------------------------
-    def import_and_export(name, snapshot_path, expect_ok=True):
+    def import_and_export(name, snapshot_path, expect_ok=True, plugins=''):
         """Import (its own run: the importer renames the file it consumed and does not reach
         --create-snapshot), stop at A's head, then export from the imported state."""
         d = work / name
         if d.exists():
             shutil.rmtree(d)
         d.mkdir()
-        write_config(d, produce=False)
+        write_config(d, produce=False, plugins=plugins)
         shutil.copy2(snapshot_path, d / 'in.vizjson')
         log_path = d / 'import.log'
         node = subprocess.Popen([vizd, '-d', str(d), '--snapshot', str(d / 'in.vizjson')],
@@ -221,6 +251,41 @@ def main():
         if cur_c[k] <= len(snap_a['state'].get(k, [])):
             problems.append('case not exercised: %s cursor %d with %d stored' % (k, cur_c[k], len(snap_a['state'].get(k, []))))
 
+    # --- prediction markets: the next id on the imported node and on the replayed one -------
+    def next_market(name, d):
+        """Produce on this node, create one more market, export; the market ids it then holds."""
+        write_config(d, produce=True)
+        node = subprocess.Popen([vizd, '-d', str(d)], stdout=open(d / 'producer.log', 'w'), stderr=subprocess.STDOUT)
+        try:
+            for _ in range(180):
+                try:
+                    if rpc('database_api.get_dynamic_global_properties', [])['head_block_number'] >= head + 2:
+                        break
+                except Exception:
+                    pass
+                time.sleep(1)
+            else:
+                return 'did not produce past #%s, see %s' % (head, d / 'producer.log')
+            if wallet(args.cli_wallet, d, [create_market('next')]) != 1:
+                return 'could not create a market, see %s' % (d / 'wallet.log')
+        finally:
+            node.send_signal(signal.SIGINT)
+            node.wait(timeout=120)
+        write_config(d, produce=False)
+        run_once(vizd, d, '--create-snapshot', str(work / (name + '-next.vizjson')))
+        return sorted(m['id'] for m in read_snapshot(work / (name + '-next.vizjson'))['state']['pm_market'])
+
+    markets_a = sorted(m['id'] for m in snap_a['state'].get('pm_market', []))
+    next_b, next_c = next_market('B', work / 'B'), next_market('C', c)
+    if isinstance(next_b, str) or isinstance(next_c, str):
+        problems.append('next market id: imported node: %r; replayed node: %r' % (next_b, next_c))
+    elif next_b != next_c or len(next_b) != len(markets_a) + 1 or next_b[-1] != cur_c['pm_market']:
+        problems.append('the next market got a different id: A held %r (cursor %d), imported node now %r, replayed node %r'
+                        % (markets_a, cur_c['pm_market'], next_b, next_c))
+    else:
+        print('PASS: with markets %r in the snapshot, the next market got id %d on the imported node and on the replayed one'
+              % (markets_a, next_b[-1]))
+
     # --- format variants ---------------------------------------------------------------------
     old = read_snapshot(work / 'A.vizjson')
     del old['state']['index_next_id']
@@ -250,17 +315,17 @@ def main():
     else:
         print('PASS: a map without the entry of an empty index is refused')
 
-    meta = read_snapshot(work / 'A.vizjson')
-    if meta['state']['index_next_id'].pop('pm_market_meta', None) is None:
-        print('SKIP: A runs without prediction_market_api, so its map has no pm_market_meta entry '
-              'to remove; every import above already ran without it')
+    # A runs without prediction_market_api, so its map has no pm_market_meta entry. A node that
+    # does run the plugin has that index, empty after the import, and must still take the map.
+    if 'pm_market_meta' in cur_a:
+        problems.append('premise: A exported a pm_market_meta cursor without the plugin')
+    cur_m, log = import_and_export('B-meta', work / 'A.vizjson', expect_ok=False, plugins='prediction_market_api')
+    if cur_m is None:
+        problems.append('a node with prediction_market_api refused a map from a node without it, see %s'
+                        % (work / 'B-meta' / 'import.log'))
     else:
-        write_snapshot(meta, work / 'A-meta.vizjson')
-        cur_m, log = import_and_export('B-meta', work / 'A-meta.vizjson')
-        if cur_m is None:
-            problems.append('a map without the pm_market_meta entry was refused')
-        else:
-            print('PASS: a map without the entry of the optional pm_market_meta index imports')
+        print('PASS: a node with prediction_market_api imports a map without the pm_market_meta entry; '
+              'its cursor there: %r' % cur_m.get('pm_market_meta'))
 
     for p in problems:
         print('FAIL: ' + p)
