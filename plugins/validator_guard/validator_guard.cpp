@@ -60,7 +60,6 @@ struct validator_guard_plugin::impl {
     bool                        _stale_production_config = false; // mirrors enable-stale-production from validator config
     boost::signals2::connection _applied_block_connection;   // applied_block signal connection
     
-    std::map<std::string, uint32_t> _auto_disable_count; // Number of times each validator was auto-disabled (due to consecutive blocks)
     uint32_t _auto_disable_max = 3; // Limit after which we stop performing auto-restore entirely
     
     
@@ -68,16 +67,14 @@ struct validator_guard_plugin::impl {
     // Per-validator consecutive block counter: validator_name -> count of consecutive blocks produced
     std::map<std::string, uint32_t> _consecutive_blocks;
 
-    // Validators that have been auto-disabled and are awaiting manual intervention
-    // (we should NOT auto-restore them — only a restart or explicit action should re-enable)
-    std::set<std::string> _auto_disabled_validators;
-
-    // Auto-disables not yet seen as a null key on-chain. The committed key stays set until
-    // the disable is in a block, so a present key alone does not mean somebody restored it.
+    // The consecutive-block auto-disable: which validators are disabled by it (not to be
+    // restored blindly), how many times, and which disables were not yet seen as a null key
+    // on-chain. The committed key stays set until the disable is in a block, so a present
+    // key alone does not mean somebody restored it.
     disable_confirmation _disable_confirmation;
 
     // Operator-intent latch: validators disabled through node_admin stay disabled.
-    // Unlike _auto_disabled_validators this is NOT about consecutive blocks and is not
+    // Unlike the auto-disable above this is NOT about consecutive blocks and is not
     // cleared by the periodic check; it survives restarts through a file in the data dir,
     // otherwise a redeploy would silently re-enable a validator the operator turned off.
     std::set<std::string> _operator_hold;
@@ -260,21 +257,10 @@ bool validator_guard_plugin::impl::check_and_restore_internal() {
             // A key that stays on-chain means the futility cycle is over; the cycle counter is
             // kept (see restore_backoff::on_key_present), the hold is cleared.
             _restore_backoff.on_key_present(name);
-            switch (_disable_confirmation.on_key_present(name, now.sec_since_epoch())) {
-            case disable_confirmation::key_present::restored:
-                // The auto-disable landed and the key is back (or there was none): somebody
-                // restored it, so the flag and the counter start over.
-                _auto_disabled_validators.erase(name);
-                _auto_disable_count.erase(name);
-                break;
-            case disable_confirmation::key_present::expired:
-                // The disable can no longer be included. A new streak is a new disable, but
-                // nobody restored anything: the counter stays.
-                _auto_disabled_validators.erase(name);
-                break;
-            case disable_confirmation::key_present::in_flight:
-                break;   // failed locally or not in a block yet: flag and counter stay
-            }
+            // Restored: the flag and the counter start over. In flight (failed locally, or not
+            // in a block yet): both stay. Expired without landing: the flag goes, the counter
+            // stays, at this check and at every later one (disable_confirmation.hpp).
+            _disable_confirmation.on_key_present(name, now.sec_since_epoch());
             continue;
         }
 
@@ -317,8 +303,8 @@ bool validator_guard_plugin::impl::check_and_restore_internal() {
 
         // If this validator was auto-disabled by the consecutive-block guard,
         // do NOT auto-restore it — the operator must investigate and restart
-        if (_auto_disabled_validators.count(name)) {
-            uint32_t count = _auto_disable_count.count(name) ? _auto_disable_count.at(name) : 0;
+        if (_disable_confirmation.is_disabled(name)) {
+            uint32_t count = _disable_confirmation.count(name);
             if (_auto_disable_max > 0 && count >= _auto_disable_max) {
                 dlog("validator_guard: '${w}' reached max auto-disable limit (${c}/${m}), "
                      "blocking auto-restore", ("w", name)("c", count)("m", _auto_disable_max));
@@ -326,7 +312,7 @@ bool validator_guard_plugin::impl::check_and_restore_internal() {
             }
             // Allow auto-restore because count is below limit. 
             // We clear the flag so the logic below proceeds with restoration.
-            _auto_disabled_validators.erase(name); 
+            _disable_confirmation.on_auto_restore(name);
             _consecutive_blocks[name] = 0; // reset consecutive block count on auto-restore
             ilog("validator_guard: '${w}' was auto-disabled, attempting automatic restore (${c}/${m})", ("w", name)("c", count)("m", _auto_disable_max));
         }
@@ -461,12 +447,7 @@ void validator_guard_plugin::impl::send_validator_disable(
 
         // Mark this validator as auto-disabled so we don't auto-restore it. A re-send (the
         // key was still set on our chain at our next block) is the same disable: not counted.
-        if (_auto_disabled_validators.insert(validator_name).second) {
-            _auto_disable_count[validator_name]++;
-        }
-        _disable_confirmation.on_disable_sent(validator_name, expiration.sec_since_epoch());
-
-        const uint32_t cnt = _auto_disable_count[validator_name];
+        const uint32_t cnt = _disable_confirmation.on_disable_sent(validator_name, expiration.sec_since_epoch());
         if (_auto_disable_max > 0 && cnt >= _auto_disable_max) {
             wlog("validator_guard: '${w}' was auto-disabled ${c} times — "
                 "auto-restore PERMANENTLY BLOCKED until node restart",
@@ -602,7 +583,7 @@ void validator_guard_plugin::impl::disable_on_shutdown() {
 // ─── operator hold latch ─────────────────────────────────────────────────────
 // A hold is "the operator turned this validator off through node_admin". It is persisted so
 // a restart/redeploy cannot silently re-enable block production, and it is distinct from
-// _auto_disabled_validators (which tracks consecutive blocks and clears itself).
+// the auto-disable state (which tracks consecutive blocks and clears itself).
 
 bool validator_guard_plugin::impl::is_held(const std::string& name) const {
     std::lock_guard<std::mutex> lock(_state_mtx);
@@ -1208,7 +1189,7 @@ void validator_guard_plugin::plugin_startup() {
                 // Sent once, and again on each further own block while the key is still set on
                 // OUR chain: the local write is posted and can fail (write-lock timeout, the tx
                 // rejected), and a block we signed after it proves the key is still live.
-                if (itr != idx.end() && (!pimpl->_auto_disabled_validators.count(producer)
+                if (itr != idx.end() && (!pimpl->_disable_confirmation.is_disabled(producer)
                                          || itr->signing_key != null_key)) {
                     wlog("validator_guard: validator '${w}' produced ${c} consecutive blocks (potential local fork) — "
                          "auto-disabling (threshold=${t})",
