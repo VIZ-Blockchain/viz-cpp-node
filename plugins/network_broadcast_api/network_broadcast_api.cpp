@@ -82,9 +82,17 @@ namespace graphene {
                 /// Called with _mtx released: an answer may start the next request of a batch
                 /// right here, and that request locks _mtx.
                 static void run(const std::vector<std::function<void()>> &answers) {
-                    for (const auto &answer : answers) {
-                        answer();
-                    }
+                    callbacks::run(answers, [] {
+                        try {
+                            throw;
+                        } catch (const fc::exception &e) {
+                            elog("confirmation answer failed: ${e}", ("e", e.to_detail_string()));
+                        } catch (const std::exception &e) {
+                            elog("confirmation answer failed: ${e}", ("e", e.what()));
+                        } catch (...) {
+                            elog("confirmation answer failed");
+                        }
+                    });
                 }
 
                 using callbacks = confirmation_callbacks<transaction_id_type, time_point_sec, broadcast_transaction_synchronous_t>;
@@ -218,15 +226,7 @@ namespace graphene {
                     // Not here: applied_block is emitted under the chain read lock, and an answer
                     // may continue a batch whose next request (a broadcast) needs the write lock.
                     if( !answers.empty() ) {
-                        pimpl->_json_rpc.post( [answers = std::move( answers )] {
-                            try {
-                                impl::run( answers );
-                            } catch( const fc::exception& e ) {
-                                elog( "confirmation answer failed: ${e}", ("e", e.to_detail_string()) );
-                            } catch( const std::exception& e ) {
-                                elog( "confirmation answer failed: ${e}", ("e", e.what()) );
-                            }
-                        } );
+                        pimpl->_json_rpc.post( [answers = std::move( answers )] { impl::run( answers ); } );
                     }
                 } FC_LOG_AND_RETHROW() }
         }

@@ -3,6 +3,7 @@
 #include <graphene/plugins/network_broadcast_api/confirmation_callbacks.hpp>
 
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -24,8 +25,9 @@ namespace {
             return r;
         }
         /// What the owner does: collect under its lock, answer after releasing it.
+        int failures = 0;
         void run(const callbacks::answers &answers) {
-            for (const auto &answer : answers) answer();
+            callbacks::run(answers, [this] { ++failures; });
         }
         void accept(callbacks::registration r) {
             callbacks::answers out;
@@ -153,4 +155,25 @@ BOOST_FIXTURE_TEST_CASE(answers_are_handed_back_not_called, fixture) {
 
     run(out);
     BOOST_CHECK_EQUAL(log, "a+ b+ c- ");
+}
+
+// PR #314 review: the registrations are removed when the answers are collected, so a send that
+// throws on a closed connection must not drop the answers queued behind it.
+BOOST_FIXTURE_TEST_CASE(a_failed_answer_does_not_cost_the_others_theirs, fixture) {
+    add(7, 100, "a");
+    const auto closed = cbs.add(8, 100, [](const std::string &) { throw std::runtime_error("connection closed"); });
+    accept(closed);
+    add(9, 100, "c");
+    add(10, 50, "d");
+
+    callbacks::answers out;
+    cbs.confirm(7, "+", out);
+    cbs.confirm(8, "+", out);
+    cbs.confirm(9, "+", out);
+    cbs.expire(60, [](int) { return std::string("-"); }, out);
+    BOOST_CHECK(cbs.empty());
+
+    run(out);
+    BOOST_CHECK_EQUAL(log, "a+ c+ d- ");
+    BOOST_CHECK_EQUAL(failures, 1);
 }

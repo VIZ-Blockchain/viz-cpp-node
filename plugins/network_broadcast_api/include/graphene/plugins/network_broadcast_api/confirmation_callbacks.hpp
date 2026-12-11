@@ -84,6 +84,20 @@ namespace graphene { namespace plugins { namespace network_broadcast_api {
             }
         }
 
+        /// Runs the collected answers, with the owner's lock released. Their registrations are
+        /// gone already, so an answer that throws (its connection closed under the send) must
+        /// not take the rest with it: on_failure() is called inside the handler, the loop goes on.
+        template<typename F>
+        static void run(const answers &due, F &&on_failure) {
+            for (const auto &answer : due) {
+                try {
+                    answer();
+                } catch (...) {
+                    on_failure();
+                }
+            }
+        }
+
     private:
         struct entry {
             registration seq;
