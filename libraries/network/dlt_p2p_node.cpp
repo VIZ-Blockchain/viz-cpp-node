@@ -3031,6 +3031,28 @@ void dlt_p2p_node::requeue_paused_tail(std::vector<graphene::protocol::signed_bl
     _paused_block_queue.swap(merged);
 }
 
+bool dlt_p2p_node::clear_catchup_after_pause_if_caught_up() {
+    // A drain in flight holds its blocks in a local batch, so the shared queue looks empty
+    // to any other fiber. The flag stays up until the owner is done and nothing is queued:
+    // a tail requeued by a deferred resize still needs the periodic drain.
+    if (_paused_queue_draining || !_paused_block_queue.empty()) return false;
+
+    uint32_t our_head = _delegate->get_head_block_num();
+    for (const auto& _pi : _peer_states) {
+        const auto& s = _pi.second;
+        if ((s.lifecycle_state == DLT_PEER_LIFECYCLE_ACTIVE ||
+             s.lifecycle_state == DLT_PEER_LIFECYCLE_SYNCING) &&
+            s.peer_head_num > our_head) {
+            return false;
+        }
+    }
+    if (_catchup_after_pause.exchange(false)) {
+        ilog(DLT_LOG_GREEN "Post-pause catchup complete, no gap remaining (head=#${h})" DLT_LOG_RESET,
+             ("h", our_head));
+    }
+    return true;
+}
+
 void dlt_p2p_node::run_resume_on_p2p_thread() {
     ilog("DLT P2P: block processing resumed");
 
@@ -3044,28 +3066,10 @@ void dlt_p2p_node::run_resume_on_p2p_thread() {
             _thread->async([this]() {
                 drain_paused_block_queue();
 
-                // After draining, check if we are still behind peers.
-                // If not, clear the catchup flag so production resumes.
-                uint32_t our_head = _delegate->get_head_block_num();
-                bool any_ahead = false;
-                for (const auto& _pi : _peer_states) {
-                    const auto& s = _pi.second;
-                    if ((s.lifecycle_state == DLT_PEER_LIFECYCLE_ACTIVE ||
-                         s.lifecycle_state == DLT_PEER_LIFECYCLE_SYNCING) &&
-                        s.peer_head_num > our_head) {
-                        any_ahead = true;
-                        break;
-                    }
-                }
-                // A tail kept back by a deferred resize also keeps the periodic drain going.
-                if (!any_ahead && _paused_block_queue.empty()) {
-                    _catchup_after_pause = false;
-                    ilog(DLT_LOG_GREEN "Post-pause queue drain complete, no gap remaining (head=#${h})" DLT_LOG_RESET,
-                         ("h", our_head));
-                } else {
-                    ilog(DLT_LOG_ORANGE "Post-pause queue drain complete, but peers still ahead (head=#${h}). Requesting gap fill." DLT_LOG_RESET,
-                         ("h", our_head));
-                    // Gap fill / sync will be triggered by periodic_task()
+                // Gap fill / sync is triggered by periodic_task(), which also clears the flag later.
+                if (!clear_catchup_after_pause_if_caught_up()) {
+                    ilog(DLT_LOG_ORANGE "Post-pause queue drain not finished or peers still ahead (head=#${h})" DLT_LOG_RESET,
+                         ("h", _delegate->get_head_block_num()));
                 }
             });
         }
@@ -4645,30 +4649,12 @@ void dlt_p2p_node::periodic_task() {
 
     // Post-pause catchup: drain queued blocks and/or clear the flag
     // when caught up.
-    if (_catchup_after_pause && _delegate) {
+    // A queued tail is drained even with the flag down: transition_to_forward() clears the
+    // flag without looking at the queue.
+    if ((_catchup_after_pause || !_paused_block_queue.empty()) && _delegate) {
         try {
-            // If there are still queued blocks, drain them first
-            if (!_paused_block_queue.empty()) {
-                drain_paused_block_queue();
-            }
-
-            // After drain (or if queue was empty), check if we're still behind
-            uint32_t our_head = _delegate->get_head_block_num();
-            bool any_ahead = false;
-            for (const auto& _pi : _peer_states) {
-                const auto& s = _pi.second;
-                if ((s.lifecycle_state == DLT_PEER_LIFECYCLE_ACTIVE ||
-                     s.lifecycle_state == DLT_PEER_LIFECYCLE_SYNCING) &&
-                    s.peer_head_num > our_head) {
-                    any_ahead = true;
-                    break;
-                }
-            }
-            if (!any_ahead && _paused_block_queue.empty()) {
-                _catchup_after_pause = false;
-                ilog(DLT_LOG_GREEN "Post-pause catchup complete, no gap remaining (head=#${h})" DLT_LOG_RESET,
-                     ("h", our_head));
-            }
+            drain_paused_block_queue();
+            clear_catchup_after_pause_if_caught_up();
         } catch (const fc::exception& e) { wlog("catchup_after_pause: ${e}", ("e", e.to_detail_string())); }
           catch (const std::exception& e) { wlog("catchup_after_pause: ${e}", ("e", std::string(e.what()))); }
     }

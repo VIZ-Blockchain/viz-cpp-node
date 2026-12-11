@@ -6,7 +6,8 @@ queue. This compiles the production drain_paused_block_queue() and requeue_pause
 against a stub node whose accept runs a hook while it "yields", and checks: a second
 drain started from inside the first returns at once; blocks queued meanwhile are applied
 by the owner; a re-pause and a deferred resize keep the unprocessed tail (ahead of
-anything queued meanwhile, within the queue cap).
+anything queued meanwhile, within the queue cap); the catch-up flag is not cleared by
+another fiber while the owner still holds blocks in its local batch.
 
 Run: python3 tests/p2p/test_paused_queue_drain.py [--baseline]
   --baseline  run against origin/master (expected to fail before the fix).
@@ -24,9 +25,13 @@ source = (subprocess.check_output(['git', 'show', 'origin/master:' + PATH], cwd=
 drain = method(source, 'void dlt_p2p_node::drain_paused_block_queue(')
 SIG = 'void dlt_p2p_node::requeue_paused_tail('
 requeue = method(source, SIG) if SIG in source else ''
+SIG = 'bool dlt_p2p_node::clear_catchup_after_pause_if_caught_up('
+caught_up = method(source, SIG) if SIG in source else ''
 
 fixture = r'''
 #include <algorithm>
+#include <atomic>
+#include <map>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -44,6 +49,8 @@ struct signed_block { uint32_t n; std::vector<int> transactions; std::string val
     uint32_t block_num() const { return n; } };
 } namespace network { struct deferred_resize_exception {}; } }
 enum class dlt_block_accept_result { ACCEPTED, ALREADY_KNOWN };
+enum { DLT_PEER_LIFECYCLE_ACTIVE, DLT_PEER_LIFECYCLE_SYNCING };
+struct peer_state { int lifecycle_state; uint32_t peer_head_num; };
 struct dlt_p2p_node {
     static constexpr size_t PAUSED_QUEUE_MAX = 8;
     std::vector<graphene::protocol::signed_block> _paused_block_queue;
@@ -58,11 +65,17 @@ struct dlt_p2p_node {
         return dlt_block_accept_result::ACCEPTED;
     }
     void on_block_applied(const graphene::protocol::signed_block&, bool) {}
+    std::atomic<bool> _catchup_after_pause{true};
+    std::map<int, peer_state> _peer_states;
+    dlt_p2p_node* _delegate = this;
+    uint32_t get_head_block_num() const { return applied.empty() ? 0 : applied.back(); }
+    bool clear_catchup_after_pause_if_caught_up();
     void drain_paused_block_queue();
     void requeue_paused_tail(std::vector<graphene::protocol::signed_block>& batch, size_t from);
 };
 DRAIN
 REQUEUE
+CAUGHT_UP
 using B = graphene::protocol::signed_block;
 static std::vector<uint32_t> nums(const std::vector<B>& q) { std::vector<uint32_t> r; for (auto& b : q) r.push_back(b.n); return r; }
 static void fill(dlt_p2p_node& n, std::vector<uint32_t> v) { for (auto x : v) n._paused_block_queue.push_back({x, {}, ""}); }
@@ -106,10 +119,26 @@ int main() {
       check(nums(n._paused_block_queue) == V({2, 3, 4, 5, 6, 10, 11, 20}),
             "over the cap the lowest heights are kept"); }
 
+    { dlt_p2p_node n; fill(n, {1, 2, 3});
+      bool cleared_mid_drain = true;
+      // The periodic task runs while the owner yields in block 1: the shared queue is empty.
+      n.hook = [&](uint32_t b) { if (b == 1) { n.drain_paused_block_queue();
+                                               cleared_mid_drain = n.clear_catchup_after_pause_if_caught_up(); }
+                                 if (b == 3) throw graphene::network::deferred_resize_exception(); };
+      n.drain_paused_block_queue();
+      check(!cleared_mid_drain && n._catchup_after_pause, "another fiber does not clear the flag while a drain is in flight");
+      check(!n.clear_catchup_after_pause_if_caught_up() && n._catchup_after_pause && nums(n._paused_block_queue) == V({3}),
+            "the flag stays set while a requeued tail waits");
+      n.hook = nullptr; n.drain_paused_block_queue();
+      check(n.clear_catchup_after_pause_if_caught_up() && !n._catchup_after_pause, "it clears once the tail is drained"); }
+
+    { dlt_p2p_node n; n._peer_states[1] = {DLT_PEER_LIFECYCLE_ACTIVE, 5};
+      check(!n.clear_catchup_after_pause_if_caught_up() && n._catchup_after_pause, "a peer ahead keeps the flag set"); }
+
     if (bad) return 1;
     std::cout << "PASS: one drain owns the paused queue; a stopped drain keeps its tail\n";
 }
-'''.replace('DRAIN', drain).replace('REQUEUE', requeue)
+'''.replace('DRAIN', drain).replace('REQUEUE', requeue).replace('CAUGHT_UP', caught_up)
 
 with tempfile.TemporaryDirectory(prefix='viz-paused-drain-') as tmp:
     p = Path(tmp)
@@ -117,5 +146,5 @@ with tempfile.TemporaryDirectory(prefix='viz-paused-drain-') as tmp:
     r = subprocess.run(['c++', '-std=c++17', '-O0', '-Wall', '-Wextra', '-Wno-unused-parameter',
                         str(p / 'test.cpp'), '-o', str(p / 'test')])
     if r.returncode:
-        sys.exit('FAIL: the drain does not compile against the fixture (missing owner/requeue?)')
+        sys.exit('FAIL: the drain does not compile against the fixture (missing owner/requeue/caught-up check?)')
     sys.exit(subprocess.run([str(p / 'test')]).returncode)
