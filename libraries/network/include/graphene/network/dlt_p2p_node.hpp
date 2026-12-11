@@ -230,7 +230,12 @@ public:
     void broadcast_chain_status();
 
     // ── State queries (called by p2p_plugin) ─────────────────────
-    uint32_t    get_connection_count() const;
+    uint32_t    get_connection_count() const;   // p2p thread only: walks the peer map
+    // Any thread: the count as of the p2p thread's last publish (after each message,
+    // each disconnect and each 5 s periodic tick), without waiting on the p2p thread.
+    uint32_t    get_published_connection_count() const {
+        return _published_connection_count.load(std::memory_order_relaxed);
+    }
     fc::time_point get_last_network_block_time() const;
     void        set_block_production(bool producing);
     void        resync_from_lib(bool force_emergency = false);
@@ -732,6 +737,10 @@ private:
     std::atomic<uint32_t>           _cached_our_lib{0};
     std::atomic<uint64_t>           _peer_lib_version{0};
     void                            refresh_peer_lib_cache();
+    void                            publish_connection_count() {
+        _published_connection_count.store(get_connection_count(), std::memory_order_relaxed);
+    }
+    std::atomic<uint32_t>           _published_connection_count{0};
 
     // ── Incoming IP blocklist ─────────────────────────────────────
     // IPs that sent oversized/malformed messages are blocked temporarily
