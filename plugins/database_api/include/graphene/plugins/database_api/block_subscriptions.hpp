@@ -17,6 +17,10 @@ namespace graphene { namespace plugins { namespace database_api {
      * mutex. A slot never relies on a connection handle published after connect() returns: a
      * block can be delivered before that. Instead signals2 hands each slot its own connection
      * (connect_extended). A slot also keeps its subscription alive and retires it at most once.
+     *
+     * An owner (the connection a subscription answers to) holds one live subscription at a
+     * time: every one of them receives every block until the connection closes, so more than
+     * one is only a multiplier on the node's per-block work.
      */
     template<typename Block>
     class block_subscriptions final {
@@ -30,12 +34,23 @@ namespace graphene { namespace plugins { namespace database_api {
             }
         }
 
+        /// @return false, and nothing is registered, if the owner already has a live subscription.
+        /// An empty owner is not limited.
         template<typename Signal>
-        void add(Signal &signal, callback_type callback) {
+        bool add(Signal &signal, callback_type callback, std::weak_ptr<void> owner = std::weak_ptr<void>()) {
             auto sub = std::make_shared<subscription>();
             sub->callback = std::move(callback);
+            sub->owner = owner;
             {
+                const auto live_owner = owner.lock();
                 std::lock_guard<std::mutex> guard(_mutex);
+                if (live_owner) {
+                    for (const auto &other : _active) {
+                        if (!other->retired && other->owner.lock() == live_owner) {
+                            return false;
+                        }
+                    }
+                }
                 _active.push_back(sub);
                 sub->it = std::prev(_active.end());
             }
@@ -54,6 +69,7 @@ namespace graphene { namespace plugins { namespace database_api {
                 });
             std::lock_guard<std::mutex> guard(_mutex);
             sub->connection = connection;   // only for the destructor; a slot has its own
+            return true;
         }
 
         /// Forget the subscriptions retired since the last call.
@@ -73,6 +89,7 @@ namespace graphene { namespace plugins { namespace database_api {
     private:
         struct subscription {
             callback_type callback;
+            std::weak_ptr<void> owner;
             boost::signals2::connection connection;
             typename std::list<std::shared_ptr<subscription>>::iterator it;
             bool retired = false;   // guarded by _mutex

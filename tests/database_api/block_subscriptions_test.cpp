@@ -91,3 +91,34 @@ BOOST_AUTO_TEST_CASE(registration_and_retirement_race_without_loss) {
     BOOST_CHECK_EQUAL(sig.num_slots(), 0u);
     BOOST_CHECK_EQUAL(subs.active_count(), 0u);
 }
+
+BOOST_AUTO_TEST_CASE(an_owner_holds_one_live_subscription) {
+    signal_type sig;
+    block_subscriptions<int> subs;
+    auto con = std::make_shared<int>(0), other = std::make_shared<int>(0);
+    bool closed = false;
+    int extra = 0;
+    BOOST_CHECK(subs.add(sig, [&](const int &) { if (closed) throw std::runtime_error("connection closed"); }, con));
+    BOOST_CHECK(!subs.add(sig, [&](const int &) { ++extra; }, con));
+    BOOST_CHECK(subs.add(sig, [](const int &) {}, other));   // another connection is not affected
+    BOOST_CHECK_EQUAL(subs.active_count(), 2u);
+    sig(1);
+    BOOST_CHECK_EQUAL(extra, 0);   // the refused one was never connected
+
+    closed = true;
+    sig(2);   // the first one fails and is retired: its owner may subscribe again, even before the sweep
+    BOOST_CHECK(subs.add(sig, [](const int &) {}, con));
+    subs.clear_retired();
+    BOOST_CHECK_EQUAL(subs.active_count(), 2u);
+}
+
+BOOST_AUTO_TEST_CASE(a_subscription_without_an_owner_is_not_limited) {
+    signal_type sig;
+    block_subscriptions<int> subs;
+    BOOST_CHECK(subs.add(sig, [](const int &) {}));
+    BOOST_CHECK(subs.add(sig, [](const int &) {}));
+    std::weak_ptr<void> gone = std::make_shared<int>(0);   // expired: no connection to count against
+    BOOST_CHECK(subs.add(sig, [](const int &) {}, gone));
+    BOOST_CHECK(subs.add(sig, [](const int &) {}, gone));
+    BOOST_CHECK_EQUAL(subs.active_count(), 4u);
+}
