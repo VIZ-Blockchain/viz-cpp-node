@@ -521,6 +521,9 @@ namespace graphene {
                             http_server.set_http_handler([this](connection_hdl hdl) {
                                 this->handle_http_message(&this->http_server, hdl);
                             });
+                            // This listener has no message handler: an upgraded connection could only
+                            // sit here holding a descriptor, outside the per-IP WebSocket cap.
+                            http_server.set_validate_handler([](connection_hdl) { return false; });
 
                             ilog("start listening for http requests");
                             http_server.listen(*http_endpoint);
