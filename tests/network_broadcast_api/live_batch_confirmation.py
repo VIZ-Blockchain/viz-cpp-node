@@ -74,18 +74,28 @@ def closed_connection_case(args):
     sync = 'network_broadcast_api.broadcast_transaction_synchronous'
     url = urllib.parse.urlparse(args.http)
     body = json.dumps(call(sync, [gone], 1)).encode()
+    # Start right after a block, so the request is accepted well before the next one confirms it.
+    dgp = lambda: post(args, call('database_api.get_dynamic_global_properties', [], 0))['result']['head_block_number']
+    head = dgp()
+    while dgp() == head:
+        time.sleep(0.02)
     s = socket.create_connection((url.hostname, url.port), timeout=10)
     s.sendall(b'POST / HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\n'
               b'Content-Length: %d\r\n\r\n' % len(body) + body)
-    time.sleep(0.05)   # the node has the request; its confirmation is a block away
+    time.sleep(0.4)   # the node has accepted the request; its confirmation is the next block
     s.close()
     reply = post(args, call(sync, [kept], 2))
     if not (reply.get('result') or {}).get('block_num'):
         return ['the independent request got no confirmation: %r' % (reply,)]
-    # The abandoned request's transaction went in first, so it is in that block or an earlier one.
-    again = post(args, call('network_broadcast_api.broadcast_transaction', [gone], 3))
-    if 'duplicate' not in json.dumps(again.get('error', '')).lower():
-        return ['the transaction of the closed connection is not in the chain: %r' % (again,)]
+    # The abandoned request's transaction went in first, so it is in that block or the one before.
+    # (Broadcasting it again proves nothing: an identical known transaction is accepted.)
+    memo = gone['operations'][0][1]['memo']
+    found = False
+    for num in (reply['result']['block_num'], reply['result']['block_num'] - 1):
+        block = post(args, call('database_api.get_block', [num], 3)).get('result') or {}
+        found = found or memo in json.dumps(block)
+    if not found:
+        return ['the transaction of the closed connection is not in the chain']
     print('PASS: a connection closed before delivery; the independent request was confirmed in block #%d'
           % reply['result']['block_num'])
     return []
