@@ -8,6 +8,10 @@ continues with element 2, whose push needs the write lock. Answered inside the
 notification, that push waited for a lock its own thread kept out and failed on the lock
 timeout. Answered on the request pool, all three elements succeed, in order.
 
+Then two independent requests wait for their confirmations and the first one's connection
+is closed before the block: the second must still get its answer, and the first one's
+transaction must still be in the chain.
+
 Needs a running node that produces blocks (a one-validator testnet is enough) and a
 cli_wallet binary to sign two transfers. Not run in CI: CI starts no node.
 
@@ -20,10 +24,12 @@ Run:
 import argparse
 import json
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -55,6 +61,36 @@ def call(method, params, rid):
     return {'jsonrpc': '2.0', 'id': rid, 'method': 'call', 'params': [api, name, params]}
 
 
+def post(args, payload):
+    req = urllib.request.Request(args.http, data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=args.timeout) as r:
+        return json.loads(r.read())
+
+
+def closed_connection_case(args):
+    """Returns the problems found."""
+    gone, kept = sign_transfers(args, 2)
+    sync = 'network_broadcast_api.broadcast_transaction_synchronous'
+    url = urllib.parse.urlparse(args.http)
+    body = json.dumps(call(sync, [gone], 1)).encode()
+    s = socket.create_connection((url.hostname, url.port), timeout=10)
+    s.sendall(b'POST / HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\n'
+              b'Content-Length: %d\r\n\r\n' % len(body) + body)
+    time.sleep(0.05)   # the node has the request; its confirmation is a block away
+    s.close()
+    reply = post(args, call(sync, [kept], 2))
+    if not (reply.get('result') or {}).get('block_num'):
+        return ['the independent request got no confirmation: %r' % (reply,)]
+    # The abandoned request's transaction went in first, so it is in that block or an earlier one.
+    again = post(args, call('network_broadcast_api.broadcast_transaction', [gone], 3))
+    if 'duplicate' not in json.dumps(again.get('error', '')).lower():
+        return ['the transaction of the closed connection is not in the chain: %r' % (again,)]
+    print('PASS: a connection closed before delivery; the independent request was confirmed in block #%d'
+          % reply['result']['block_num'])
+    return []
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--http', required=True)
@@ -71,10 +107,7 @@ def main():
              call('network_broadcast_api.broadcast_transaction', [tx2], 2),
              call('database_api.get_dynamic_global_properties', [], 3)]
     started = time.time()
-    req = urllib.request.Request(args.http, data=json.dumps(batch).encode(),
-                                 headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=args.timeout) as r:
-        reply = json.loads(r.read())
+    reply = post(args, batch)
     took = time.time() - started
 
     problems = []
@@ -90,12 +123,13 @@ def main():
         dgp = reply[2].get('result') or {}
         if confirmed.get('block_num') and dgp.get('head_block_number', 0) < confirmed['block_num']:
             problems.append('element 3 ran before element 1 was confirmed')
+    if not problems:
+        print('PASS: batch answered in order across the confirmation of tx1 in block #%d (%.1f s)'
+              % (reply[0]['result']['block_num'], took))
+    problems += closed_connection_case(args)
     for p in problems:
         print('FAIL: ' + p)
-    if problems:
-        sys.exit(1)
-    print('PASS: batch answered in order across the confirmation of tx1 in block #%d (%.1f s)'
-          % (reply[0]['result']['block_num'], took))
+    sys.exit(1 if problems else 0)
 
 
 if __name__ == '__main__':
