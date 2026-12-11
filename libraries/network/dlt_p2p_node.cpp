@@ -3069,6 +3069,17 @@ bool dlt_p2p_node::clear_catchup_after_pause_if_caught_up() {
     return true;
 }
 
+void dlt_p2p_node::clear_catchup_after_pause_on_forward() {
+    // Reaching FORWARD says the peers have nothing more for us, so there is no peer check
+    // here. It says nothing about paused blocks we have not applied yet: the validator gates
+    // production on this flag, and it must not produce on a head those blocks will replace.
+    // The periodic task drains them and then clears the flag.
+    if (_paused_queue_draining || !_paused_block_queue.empty()) return;
+    if (_catchup_after_pause.exchange(false)) {
+        ilog(DLT_LOG_GREEN "Post-pause catchup complete, clearing flag (validator production may resume)" DLT_LOG_RESET);
+    }
+}
+
 void dlt_p2p_node::run_resume_on_p2p_thread() {
     ilog("DLT P2P: block processing resumed");
 
@@ -3166,10 +3177,7 @@ void dlt_p2p_node::transition_to_forward() {
     // in FORWARD mode when this is called (e.g., from periodic sync checks).
     // Without this, _catchup_after_pause stays true forever after the first
     // transition, blocking witness production indefinitely.
-    if (_catchup_after_pause) {
-        _catchup_after_pause = false;
-        ilog(DLT_LOG_GREEN "Post-pause catchup complete, clearing flag (validator production may resume)" DLT_LOG_RESET);
-    }
+    clear_catchup_after_pause_on_forward();
 
     // Clear chain's currently_syncing flag so the witness plugin can produce.
     // call_accept_block(sync_mode=true) during SYNC sets currently_syncing=true;

@@ -13,6 +13,7 @@ Run: python3 tests/p2p/test_paused_queue_drain.py [--baseline]
   --baseline  run against origin/master (expected to fail before the fix).
 """
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,13 @@ SIG = 'void dlt_p2p_node::requeue_paused_tail('
 requeue = method(source, SIG) if SIG in source else ''
 SIG = 'bool dlt_p2p_node::clear_catchup_after_pause_if_caught_up('
 caught_up = method(source, SIG) if SIG in source else ''
+SIG = 'void dlt_p2p_node::clear_catchup_after_pause_on_forward('
+on_forward = method(source, SIG) if SIG in source else ''
+if '--baseline' not in sys.argv:
+    # The FORWARD transition must go through that check and nothing else may lower the flag there.
+    forward = method(source, 'void dlt_p2p_node::transition_to_forward(')
+    if 'clear_catchup_after_pause_on_forward();' not in forward or re.search(r'_catchup_after_pause\s*(=|\.store|\.exchange)', forward):
+        sys.exit('FAIL: transition_to_forward() lowers _catchup_after_pause without the paused-block checks')
 
 fixture = r'''
 #include <algorithm>
@@ -70,6 +78,7 @@ struct dlt_p2p_node {
     dlt_p2p_node* _delegate = this;
     uint32_t get_head_block_num() const { return applied.empty() ? 0 : applied.back(); }
     bool clear_catchup_after_pause_if_caught_up();
+    void clear_catchup_after_pause_on_forward();
     void drain_paused_block_queue();
     void requeue_paused_tail(std::vector<graphene::protocol::signed_block>& batch, size_t from);
 };
@@ -135,10 +144,27 @@ int main() {
     { dlt_p2p_node n; n._peer_states[1] = {DLT_PEER_LIFECYCLE_ACTIVE, 5};
       check(!n.clear_catchup_after_pause_if_caught_up() && n._catchup_after_pause, "a peer ahead keeps the flag set"); }
 
+    // The ordinary FORWARD transition while the owner yields in block 1, then a deferred resize.
+    { dlt_p2p_node n; fill(n, {1, 2, 3});
+      bool up_mid_drain = false;
+      n.hook = [&](uint32_t b) { if (b == 1) { n.clear_catchup_after_pause_on_forward(); up_mid_drain = n._catchup_after_pause; }
+                                 if (b == 3) throw graphene::network::deferred_resize_exception(); };
+      n.drain_paused_block_queue();
+      check(up_mid_drain, "FORWARD during an active drain leaves the flag set");
+      n.clear_catchup_after_pause_on_forward();
+      check(n._catchup_after_pause && nums(n._paused_block_queue) == V({3}), "FORWARD with a requeued tail leaves the flag set");
+      n.hook = nullptr; n.drain_paused_block_queue();
+      n.clear_catchup_after_pause_on_forward();
+      check(!n._catchup_after_pause && n.applied == V({1, 2, 3}), "FORWARD clears it once the tail is applied"); }
+
+    { dlt_p2p_node n; n._peer_states[1] = {DLT_PEER_LIFECYCLE_ACTIVE, 5};
+      n.clear_catchup_after_pause_on_forward();
+      check(!n._catchup_after_pause, "FORWARD with nothing paused clears the flag as before, whatever peers report"); }
+
     if (bad) return 1;
     std::cout << "PASS: one drain owns the paused queue; a stopped drain keeps its tail\n";
 }
-'''.replace('DRAIN', drain).replace('REQUEUE', requeue).replace('CAUGHT_UP', caught_up)
+'''.replace('DRAIN', drain).replace('REQUEUE', requeue).replace('CAUGHT_UP', caught_up + on_forward)
 
 with tempfile.TemporaryDirectory(prefix='viz-paused-drain-') as tmp:
     p = Path(tmp)

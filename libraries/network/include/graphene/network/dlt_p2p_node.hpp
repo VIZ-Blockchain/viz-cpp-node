@@ -713,6 +713,7 @@ private:
     bool                            _paused_queue_draining = false;   // a drain owns the queue (p2p thread)
     void                            drain_paused_block_queue();
     void                            requeue_paused_tail(std::vector<graphene::protocol::signed_block>& batch, size_t from);
+    void                            clear_catchup_after_pause_on_forward();     // transition_to_forward(): refuses while paused blocks are in flight or queued
     bool                            clear_catchup_after_pause_if_caught_up();   // false: still draining, queued or behind
 
     // True while queued blocks are being applied or a gap still
