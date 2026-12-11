@@ -408,7 +408,7 @@ namespace graphene {
                 pimpl->add_api_method(api_name, method_name, api/*, sig*/ );
             }
 
-            void plugin::call(const string &message, response_handler_type response_handler) {
+            void plugin::call(const string &message, response_handler_type response_handler, std::weak_ptr<void> session) {
                 try {
                     fc::variant v = fc::json::from_string(message);
 
@@ -421,6 +421,7 @@ namespace graphene {
                         msg_pack msg([response_handler](json_rpc_response &response){
                             response_handler(fc::json::to_string(response));
                         });
+                        msg.session = std::move(session);
 
                         pimpl->rpc(v, msg);
                     }

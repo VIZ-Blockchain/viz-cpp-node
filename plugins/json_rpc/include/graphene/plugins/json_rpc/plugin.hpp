@@ -110,7 +110,7 @@ namespace graphene {
                 void add_api_method(const std::string &api_name, const std::string &method_name,
                                     const api_method &api/*, const api_method_signature& sig */);
 
-                void call(const std::string &body, response_handler_type);
+                void call(const std::string &body, response_handler_type, std::weak_ptr<void> session = std::weak_ptr<void>());
 
             private:
                 class impl;
