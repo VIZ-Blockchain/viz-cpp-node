@@ -8,6 +8,10 @@ lookup by peer id alone then handed the old socket to the new attempt. This comp
 production connect_to_peer() against a stub node whose connect_to() runs a hook while it
 "yields". Offline handler test, no sockets.
 
+The same holds after the dial: building the hello can throw and sending it yields, with
+the entry already HANDSHAKING. A failed hello takes its socket out again, and a superseded
+attempt that resumes after the send starts no read loop on the newer attempt's socket.
+
 Run: python3 tests/p2p/test_connect_attempt.py [--baseline]
   --baseline  run against origin/master (expected to fail before the fix).
 """
@@ -69,8 +73,9 @@ struct dlt_p2p_node {
     std::map<peer_id, std::shared_ptr<fc::tcp_socket>> _connections;
     std::unique_ptr<thread_stub> _thread{new thread_stub};
     std::vector<peer_id> hellos, read_loops;
-    hello build_hello_message() { return {}; }
-    void send_message(peer_id p, hello) { hellos.push_back(p); }
+    std::function<void()> on_hello, on_send;     // on_send runs while the send "yields"
+    hello build_hello_message() { if (on_hello) on_hello(); return {}; }
+    void send_message(peer_id p, hello) { hellos.push_back(p); if (on_send) { auto f = on_send; on_send = nullptr; f(); } }
     void start_read_loop(peer_id p) { read_loops.push_back(p); }
     void connect_to_peer(const fc::ip::endpoint& ep);
 };
@@ -120,6 +125,45 @@ int main() {
         n._thread->run();
         check(n._connections.size() == 1 && n.hellos.size() == 1 &&
               n._peer_states[1].lifecycle_state == DLT_PEER_LIFECYCLE_HANDSHAKING, "a plain dial connects");
+    }
+    {   // 5. Building the hello fails after the entry went HANDSHAKING: socket out, entry reusable.
+        dlt_p2p_node n;
+        n.connect_to_peer(ep);
+        n.on_hello = [] { throw fc::exception{"database lock timeout"}; };
+        n._thread->run();
+        check(n._connections.empty() && n.read_loops.empty(), "a failed hello leaves no socket and no read loop");
+        check(n._peer_states[1].lifecycle_state == DLT_PEER_LIFECYCLE_DISCONNECTED, "a failed hello disconnects the entry");
+        n.on_hello = nullptr;
+        n.connect_to_peer(ep);
+        n._thread->run();
+        check(n._connections.size() == 1 && n.read_loops.size() == 1, "the next dial reuses the entry");
+    }
+    {   // 6. A's hello send yields; the peer is disconnected and B redials and registers its
+        //    socket under the same pid before A resumes.
+        dlt_p2p_node n;
+        n.connect_to_peer(ep);
+        std::shared_ptr<fc::tcp_socket> b_sock;
+        n.on_send = [&] {
+            n._connections.erase(1);                 // handle_disconnect("send failed")
+            n._peer_states[1].lifecycle_state = DLT_PEER_LIFECYCLE_DISCONNECTED;
+            n.connect_to_peer(ep);                   // attempt B
+            auto b = std::move(n._thread->q.back()); n._thread->q.pop_back();
+            b();                                     // B dials, sends hello, starts its read loop
+            b_sock = n._connections[1];
+        };
+        n._thread->run();                            // A resumes after its send
+        check(n.read_loops.size() == 1, "the superseded attempt starts no second read loop");
+        check(n._connections.size() == 1 && n._connections[1] == b_sock && b_sock && !b_sock->closed,
+              "B's socket stays registered and open");
+        check(n._peer_states[1].lifecycle_state == DLT_PEER_LIFECYCLE_HANDSHAKING, "B still owns the entry");
+    }
+    {   // 7. A's hello send yields and the peer is disconnected, with no redial: no read loop.
+        dlt_p2p_node n;
+        n.connect_to_peer(ep);
+        n.on_send = [&] { n._connections.erase(1); n._peer_states[1].lifecycle_state = DLT_PEER_LIFECYCLE_DISCONNECTED; };
+        n._thread->run();
+        check(n.read_loops.empty() && n._peer_states[1].lifecycle_state == DLT_PEER_LIFECYCLE_DISCONNECTED,
+              "a disconnect during the hello send is left as it is");
     }
     if (bad) return 1;
     std::cout << "PASS: a late dial touches its peer entry only while it is the current attempt\n";
