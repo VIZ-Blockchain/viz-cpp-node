@@ -112,6 +112,19 @@ namespace graphene {
 
                 void call(const std::string &body, response_handler_type);
 
+                using task_type = std::function<void()>;
+                using executor_type = std::function<void(task_type)>;
+
+                /// The transport (webserver) hands over the pool its requests run on; set once at
+                /// startup, before the first request.
+                void set_executor(executor_type executor);
+
+                /// Runs a late answer on the request pool. An answer that a chain notification
+                /// produces must not run inside it: the notification holds a read lock, and
+                /// answering may continue a batch whose next request needs the write lock.
+                /// Without a transport there are no requests to answer, so it runs inline.
+                void post(task_type task);
+
             private:
                 class impl;
 
