@@ -83,7 +83,7 @@ Each check (in order):
 3. **Long fork safety**: Skips if LIB is older than 200 seconds.
 4. **Expiry cleanup**: Expires stale in-flight restore attempts so they can be retried.
 5. **Key check per validator**: Reads the on-chain signing key.
-   - Key present → clears pending restore state and auto-disabled flag.
+   - Key present → clears pending restore state. The auto-disabled flag and its counter are cleared only once the disable was seen to land (the key was null) and the key is back, which is a restore. While a disable is unconfirmed and not expired, both stay. Once it expires without landing (30 s), the flag is cleared and the counter stays.
    - Key null + validator was auto-disabled → skips auto-restore (operator must investigate).
    - Key null + no restore in-flight → calls `send_witness_update`.
 

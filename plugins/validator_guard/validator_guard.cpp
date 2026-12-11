@@ -1,5 +1,6 @@
 #include <graphene/plugins/validator_guard/validator_guard.hpp>
 #include <graphene/plugins/validator_guard/restore_backoff.hpp>
+#include <graphene/plugins/validator_guard/disable_confirmation.hpp>
 
 #include <graphene/chain/database.hpp>
 #include <graphene/chain/account_object.hpp>
@@ -70,6 +71,10 @@ struct validator_guard_plugin::impl {
     // Validators that have been auto-disabled and are awaiting manual intervention
     // (we should NOT auto-restore them — only a restart or explicit action should re-enable)
     std::set<std::string> _auto_disabled_validators;
+
+    // Auto-disables not yet seen as a null key on-chain. The committed key stays set until
+    // the disable is in a block, so a present key alone does not mean somebody restored it.
+    disable_confirmation _disable_confirmation;
 
     // Operator-intent latch: validators disabled through node_admin stay disabled.
     // Unlike _auto_disabled_validators this is NOT about consecutive blocks and is not
@@ -243,6 +248,8 @@ bool validator_guard_plugin::impl::check_and_restore_internal() {
             continue;
         }
 
+        if (itr->signing_key == null_key) _disable_confirmation.on_null_key(name);
+
         // Operator disabled this validator through node_admin: the hold latch suppresses
         // auto-restore, otherwise the periodic check would re-enable it within a minute.
         if (is_held(name)) continue;
@@ -253,10 +260,21 @@ bool validator_guard_plugin::impl::check_and_restore_internal() {
             // A key that stays on-chain means the futility cycle is over; the cycle counter is
             // kept (see restore_backoff::on_key_present), the hold is cleared.
             _restore_backoff.on_key_present(name);
-            // If this validator was auto-disabled and the key is now present on-chain,
-            // clear the auto-disabled flag (operator must have manually restored)
-            _auto_disabled_validators.erase(name);
-            _auto_disable_count.erase(name); 
+            switch (_disable_confirmation.on_key_present(name, now.sec_since_epoch())) {
+            case disable_confirmation::key_present::restored:
+                // The auto-disable landed and the key is back (or there was none): somebody
+                // restored it, so the flag and the counter start over.
+                _auto_disabled_validators.erase(name);
+                _auto_disable_count.erase(name);
+                break;
+            case disable_confirmation::key_present::expired:
+                // The disable can no longer be included. A new streak is a new disable, but
+                // nobody restored anything: the counter stays.
+                _auto_disabled_validators.erase(name);
+                break;
+            case disable_confirmation::key_present::in_flight:
+                break;   // failed locally or not in a block yet: flag and counter stay
+            }
             continue;
         }
 
@@ -446,6 +464,7 @@ void validator_guard_plugin::impl::send_validator_disable(
         if (_auto_disabled_validators.insert(validator_name).second) {
             _auto_disable_count[validator_name]++;
         }
+        _disable_confirmation.on_disable_sent(validator_name, expiration.sec_since_epoch());
 
         const uint32_t cnt = _auto_disable_count[validator_name];
         if (_auto_disable_max > 0 && cnt >= _auto_disable_max) {
