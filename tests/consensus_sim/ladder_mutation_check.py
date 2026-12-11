@@ -43,6 +43,11 @@ MUTATIONS = {
         'db.with_weak_read_lock([&]() { return db.emergency_unstick_block(scheduled_time); })',
         'false',
         'unstick_after_the_timeout_of_chain_silence'),
+    # #326: a pop that reverted nothing went on to build the TC block on the head it meant to drop.
+    'tc-pop-unguarded': (
+        'FC_ASSERT(db.head_block_id() != skipped, "TC rebuild: pop_block() made no progress");',
+        '',
+        'tc_rebuild_gives_the_slot_up_while_head_cannot_be_popped'),
     'late-qc-removed': (
         '>= fc::milliseconds(400)',
         '>= fc::milliseconds(400000)',
