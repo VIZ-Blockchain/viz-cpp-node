@@ -163,6 +163,15 @@ static void release_snapshot_heap(const char* stage) {
 
 namespace detail {
 
+/// Bytes to serve for one snapshot_data_request. The client names both numbers: an offset
+/// past the end used to wrap the subtraction, and the size had no cap (one request cost
+/// ~4 GB). Clients ask for 1 MB and advance by what they receive.
+inline uint32_t snapshot_chunk_length(uint64_t offset, uint32_t chunk_size, uint64_t file_size) {
+    FC_ASSERT(offset <= file_size, "Snapshot chunk offset ${o} is past the end (${s})",
+              ("o", offset)("s", file_size));
+    return static_cast<uint32_t>(std::min<uint64_t>({chunk_size, uint64_t(1048576), file_size - offset}));
+}
+
 /// max(head, LIB) — the newest state this node already considers final.
 /// Returns 0 when the head cannot be read (a state-less node), which callers treat
 /// as "no floor": see snapshot_ahead_of_floor().
@@ -4590,11 +4599,8 @@ void snapshot_plugin::plugin_impl::handle_connection(fc::tcp_socket& sock, fc::t
                 std::ifstream chunk_in(serve_path, std::ios::binary);
                 FC_ASSERT(chunk_in.is_open(), "Failed to open snapshot for serving");
 
+                const uint32_t to_read = detail::snapshot_chunk_length(req.offset, req.chunk_size, file_size);
                 chunk_in.seekg(req.offset, std::ios::beg);
-                uint32_t to_read = req.chunk_size;
-                if (req.offset + to_read > file_size) {
-                    to_read = static_cast<uint32_t>(file_size - req.offset);
-                }
 
                 snapshot_data_reply_data reply_data;
                 reply_data.offset = req.offset;
