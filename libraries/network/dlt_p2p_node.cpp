@@ -110,7 +110,7 @@ void dlt_p2p_node::set_auto_resync_on_wedge(bool enabled) {
         ilog("DLT P2P: auto-resync-on-wedge disabled — wedge watchdog will elog only (no auto-exit)");
 }
 
-void dlt_p2p_node::block_incoming_ip(uint32_t ip, const std::string& reason) {
+void dlt_p2p_node::block_incoming_ip(uint32_t ip, const std::string& reason, bool lifted_by_peer_reset) {
     // NAT safety: if multiple active peers share this IP (nodes behind the same NAT),
     // blocking the IP would kill all of them.  Only block when a single peer is using
     // this IP — that's the typical single-machine attacker scenario.
@@ -131,6 +131,9 @@ void dlt_p2p_node::block_incoming_ip(uint32_t ip, const std::string& reason) {
         return;  // Don't punish NAT peers for one misbehaving connection
     }
     fc::time_point unblock_at = fc::time_point::now() + fc::seconds(BLOCKED_IP_DURATION_SEC);
+    // A block that must run its full time stays that way if a resettable one lands on top of it.
+    if (!lifted_by_peer_reset) _reset_lifts_block.erase(ip);
+    else if (!is_ip_blocked(ip)) _reset_lifts_block.insert(ip);
     _blocked_ips[ip] = unblock_at;
     wlog(DLT_LOG_ORANGE "Blocking IP ${ip} for ${d}s: ${r}" DLT_LOG_RESET,
          ("ip", std::string(fc::ip::address(ip)))("d", BLOCKED_IP_DURATION_SEC)("r", reason));
@@ -141,6 +144,7 @@ bool dlt_p2p_node::is_ip_blocked(uint32_t ip) {
     if (it == _blocked_ips.end()) return false;
     if (fc::time_point::now() >= it->second) {
         _blocked_ips.erase(it);
+        _reset_lifts_block.erase(ip);
         return false;
     }
     return true;
@@ -3379,8 +3383,10 @@ void dlt_p2p_node::emergency_peer_reset() {
         }
     }
 
-    // An isolated node must not stay cut off by its own blocklist.
-    _blocked_ips.clear();
+    // An isolated node must not stay cut off by the blocks it placed for malformed-packet runs:
+    // a healthy node can sit behind the same IP. Oversized-message blocks run their full time.
+    for (uint32_t ip : _reset_lifts_block) _blocked_ips.erase(ip);
+    _reset_lifts_block.clear();
 
     _sync_stagnation_retries = 0;
     _isolation_detected_time = fc::time_point();  // reset so it can trigger again later
@@ -3859,7 +3865,7 @@ void dlt_p2p_node::soft_ban_peer(peer_id peer, const std::string& reason, bool b
     // Before the state changes: the NAT check inside counts this peer among the active ones.
     if (block_ip) {
         const uint32_t ip = (uint32_t)it->second.endpoint.get_address();
-        if (ip) block_incoming_ip(ip, reason);
+        if (ip) block_incoming_ip(ip, reason, true);
     }
 
     // Notify the peer before disconnecting so they can stop spamming us

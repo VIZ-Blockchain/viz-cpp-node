@@ -736,8 +736,9 @@ private:
     // IPs that sent oversized/malformed messages are blocked temporarily
     // so they cannot reconnect and repeat the attack.
     std::map<uint32_t, fc::time_point>  _blocked_ips;
+    std::set<uint32_t>                  _reset_lifts_block;   // blocks an emergency peer reset ends early (malformed-packet runs)
     static constexpr uint32_t           BLOCKED_IP_DURATION_SEC = 3600; // 1 hour
-    void                                block_incoming_ip(uint32_t ip, const std::string& reason);
+    void                                block_incoming_ip(uint32_t ip, const std::string& reason, bool lifted_by_peer_reset = false);
     bool                                is_ip_blocked(uint32_t ip);
       // Last time a peer exchange request was sent — used by periodic_peer_exchange()
     // to dynamically throttle based on the number of active peers (see impl).

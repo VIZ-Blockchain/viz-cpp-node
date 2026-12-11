@@ -59,10 +59,11 @@ struct dlt_p2p_node {
     std::map<peer_id, std::shared_ptr<connection>> _connections;
     std::set<fc::ip::endpoint> _trusted_peers;
     std::map<uint32_t, fc::time_point> _blocked_ips;
+    std::set<uint32_t> _reset_lifts_block;
     uint32_t _sync_stagnation_retries = 0;
     fc::time_point _isolation_detected_time;
     void send_message(peer_id, const message&) {}
-    void block_incoming_ip(uint32_t ip, const std::string& reason);
+    void block_incoming_ip(uint32_t ip, const std::string& reason, bool lifted_by_peer_reset = false);
     bool is_ip_blocked(uint32_t ip);
     void emergency_peer_reset();
     bool record_packet_result(peer_id peer, bool is_good, bool malformed = false);
@@ -116,8 +117,29 @@ int main() {
     {
         dlt_p2p_node n; n.add(1, 0x0a000007);
         for (uint32_t i = 0; i < N; ++i) n.record_packet_result(1, false, true);
+        check(n.is_ip_blocked(0x0a000007), "a healthy node behind the spammer's IP is refused while the block stands");
+        n.block_incoming_ip(0x0a000008, "oversized message");
         n.emergency_peer_reset();
-        check(!n.banned(1) && !n.is_ip_blocked(0x0a000007), "an emergency peer reset clears the blocklist");
+        check(!n.banned(1) && !n.is_ip_blocked(0x0a000007), "an isolated node's peer reset lifts the malformed-packet block: the shared IP is admitted again");
+        check(n.is_ip_blocked(0x0a000008), "an oversized-message block survives the reset");
+        fc::time_point::clock += dlt_p2p_node::BLOCKED_IP_DURATION_SEC;
+        check(!n.is_ip_blocked(0x0a000008), "and still ends at its own time");
+    }
+    {
+        dlt_p2p_node n; n.add(1, 0x0a000009);
+        n.block_incoming_ip(0x0a000009, "oversized message");
+        for (uint32_t i = 0; i < N; ++i) n.record_packet_result(1, false, true);
+        n.emergency_peer_reset();
+        check(n.is_ip_blocked(0x0a000009), "a malformed-packet block on top of an oversized one does not make it resettable");
+    }
+    {
+        dlt_p2p_node n; n.add(1, 0x0a00000a);
+        for (uint32_t i = 0; i < N; ++i) n.record_packet_result(1, false, true);
+        fc::time_point::clock += dlt_p2p_node::BLOCKED_IP_DURATION_SEC;
+        check(!n.is_ip_blocked(0x0a00000a), "expired");
+        n.block_incoming_ip(0x0a00000a, "oversized message");
+        n.emergency_peer_reset();
+        check(n.is_ip_blocked(0x0a00000a), "an expired resettable block leaves nothing behind for a later oversized one");
     }
     if (bad) return 1;
     std::cout << "PASS: only a run of malformed packets blocks an IP\n";
