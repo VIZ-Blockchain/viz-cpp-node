@@ -19,7 +19,10 @@ the importer's handling of the format variants, on copies of A's snapshot:
   old      index_next_id removed (an exporter from before the cursors travelled): imports
            with a warning; the cursors fall back to max(id)+1 and are reported, not failed.
   partial  the entry of an index that holds objects removed: the import is refused.
-  empty    the entry of an index without objects removed: imports, the cursor stays 0.
+  empty    the entry of an index without objects removed: refused as well. An empty index
+           still has a cursor (here 1), and the map of this format names every chain index.
+  meta     the entry of pm_market_meta removed: imports. That index belongs to an optional
+           plugin, so an exporter without the plugin has no entry for it.
 
 Not run in CI: CI starts no node. Takes a few minutes (blocks, then four imports).
 
@@ -241,11 +244,23 @@ def main():
     empty = read_snapshot(work / 'A.vizjson')
     del empty['state']['index_next_id']['vesting_delegation']
     write_snapshot(empty, work / 'A-empty.vizjson')
-    cur_e, log = import_and_export('B-empty', work / 'A-empty.vizjson')
-    if cur_e is None or cur_e['vesting_delegation'] != 0:
-        problems.append('a map without the entry of an empty index was refused or set its cursor')
+    cur_e, log = import_and_export('B-empty', work / 'A-empty.vizjson', expect_ok=False)
+    if cur_e is not None or 'no entry for' not in log:
+        problems.append('a map without the entry of an empty index was not refused')
     else:
-        print('PASS: a map without the entry of an empty index imports; that cursor stays 0')
+        print('PASS: a map without the entry of an empty index is refused')
+
+    meta = read_snapshot(work / 'A.vizjson')
+    if meta['state']['index_next_id'].pop('pm_market_meta', None) is None:
+        print('SKIP: A runs without prediction_market_api, so its map has no pm_market_meta entry '
+              'to remove; every import above already ran without it')
+    else:
+        write_snapshot(meta, work / 'A-meta.vizjson')
+        cur_m, log = import_and_export('B-meta', work / 'A-meta.vizjson')
+        if cur_m is None:
+            problems.append('a map without the pm_market_meta entry was refused')
+        else:
+            print('PASS: a map without the entry of the optional pm_market_meta index imports')
 
     for p in problems:
         print('FAIL: ' + p)

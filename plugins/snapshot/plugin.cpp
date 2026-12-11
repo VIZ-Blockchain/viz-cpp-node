@@ -376,10 +376,16 @@ struct index_cursor_exporter {
     }
 };
 
-/// Sets every cursor the map names. An exporter writes an entry for every index it has, so an
-/// index without an entry did not exist on the exporting node and must be empty here: its
-/// cursor stays where the import left it (0). An index without an entry that DOES hold objects
-/// means the map is incomplete; it is collected in `missing` and the caller refuses the import.
+/// Sets every cursor the map names. An exporter writes an entry for every index it has, and
+/// every node has every chain index, so the map of this format (SNAPSHOT_FORMAT_VERSION 1)
+/// names them all, empty ones included: an empty index still has a cursor to carry. An index
+/// without an entry means the map is incomplete; it is collected in `missing` and the caller
+/// refuses the import. An index added to the chain later needs a new format version to be
+/// told apart here from a damaged map.
+///
+/// The one exception is pm_market_meta: the prediction_market_api plugin registers it, so an
+/// exporter running without that plugin has neither the entry nor the objects. Its entry may
+/// be absent while the index is empty here; its ids are node-local, no operation names one.
 /// A value at or below a stored id is refused later by verify_all_index_cursors.
 struct index_cursor_restorer {
     graphene::chain::database& db;
@@ -388,7 +394,8 @@ struct index_cursor_restorer {
     template<typename IndexType> void on_index(const char* name) {
         if (!db.has_index<IndexType>()) return;
         if (!cursors.contains(name)) {
-            if (!db.get_index<IndexType>().indices().empty()) missing.emplace_back(name);
+            const bool plugin_index = std::is_same<IndexType, pm_market_meta_index>::value;
+            if (!plugin_index || !db.get_index<IndexType>().indices().empty()) missing.emplace_back(name);
             return;
         }
         db.get_mutable_index<IndexType>().set_next_id(
@@ -3019,7 +3026,7 @@ void snapshot_plugin::plugin_impl::load_snapshot(const fc::path& input_path) {
 
         // Two formats. No index_next_id section: written by an exporter before the cursors
         // travelled; every cursor stays at "highest stored id + 1", with a warning. A section:
-        // it must be a map, and every index holding objects must have its entry in it.
+        // it must be a map with an entry for every chain index, empty ones included.
         if (!state.contains("index_next_id")) {
             wlog("Snapshot carries no index cursors (written by an older node): ids of objects "
                  "created from here on may differ from the network's where the newest objects "
@@ -3031,8 +3038,8 @@ void snapshot_plugin::plugin_impl::load_snapshot(const fc::path& input_path) {
             detail::index_cursor_restorer restore{db, cursors, {}};
             detail::for_each_chain_index(restore);
             FC_ASSERT(restore.missing.empty(),
-                      "Snapshot cursor map has no entry for ${m}, which hold objects; refusing an "
-                      "incomplete map", ("m", restore.missing));
+                      "Snapshot cursor map has no entry for ${m}; refusing an incomplete map",
+                      ("m", restore.missing));
         }
 
         // Cursor integrity: after this import every index must be able to hand out ids that

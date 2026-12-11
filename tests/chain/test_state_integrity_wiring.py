@@ -49,6 +49,7 @@ MUTATION_FILE = {
     'cursors-not-exported': 'snapshot_cpp',
     'cursors-not-restored': 'snapshot_cpp',
     'incomplete-cursor-map-accepted': 'snapshot_cpp',
+    'empty-index-without-cursor-accepted': 'snapshot_cpp',
     'callback-not-registered': 'snapshot_cpp',
     'forced-does-not-start-thread': 'snapshot_cpp',
     'no-forced-bypass-of-timeout': 'snapshot_cpp',
@@ -69,6 +70,7 @@ MUTATIONS = {
     'cursors-not-exported': [('state("index_next_id", fc::variant_object(cursors.out));', '')],
     'cursors-not-restored': [('detail::for_each_chain_index(restore);', '')],
     'incomplete-cursor-map-accepted': [('FC_ASSERT(restore.missing.empty(),', 'FC_ASSERT(true ||')],
+    'empty-index-without-cursor-accepted': [('if (!plugin_index || !db.get_index', 'if (!db.get_index')],
     'callback-not-registered': [('chain_plug.snapshot_force_recovery_callback = [this]() {', 'auto unused = [this]() {')],
     'forced-does-not-start-thread': None,  # callable, see below
     'no-forced-bypass-of-timeout': [('elapsed > timeout || forced', 'elapsed > timeout')],
@@ -269,6 +271,12 @@ def wiring_problems(**files):
     if not re.search(r'FC_ASSERT\(\s*restore\.missing\.empty\(\)', import_masked):
         problems.append('load_snapshot() accepts an incomplete cursor map: an index with objects '
                         'but no entry keeps a max(id)+1 cursor without a word')
+    # ... and so is one that lacks an EMPTY chain index: its cursor would silently reset to 0.
+    # Only the optional plugin index may go without an entry, and only while it is empty.
+    if not re.search(r'if \(!plugin_index \|\| !db\.get_index<IndexType>\(\)\.indices\(\)\.empty\(\)\) '
+                     r'missing\.emplace_back\(name\);', _masked(files['snapshot_cpp'])):
+        problems.append('the cursor restorer accepts a map without the entry of an empty chain '
+                        'index: that cursor silently resets to 0')
 
     # --- 3a. The chain plugin carries the callback ------------------------------------
     chain_hpp = _masked(files['chain_plugin_hpp'])
