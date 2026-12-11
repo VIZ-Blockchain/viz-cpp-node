@@ -1551,6 +1551,11 @@ namespace graphene {
             void webserver_plugin::plugin_startup() {
                 my->api = appbase::app().find_plugin<plugins::json_rpc::plugin>();
                 FC_ASSERT(my->api != nullptr, "Could not find API Register Plugin");
+                // Late answers (a transaction confirmed by a block) run on the request pool, not
+                // inside the chain notification that produced them.
+                my->api->set_executor([impl = my.get()](plugins::json_rpc::plugin::task_type task) {
+                    boost::asio::post(impl->thread_pool_ios, std::move(task));
+                });
 
                 my->chain_plugin = appbase::app().find_plugin<chain::plugin>();
                 my->snap_plugin = appbase::app().find_plugin<snapshot::snapshot_plugin>();

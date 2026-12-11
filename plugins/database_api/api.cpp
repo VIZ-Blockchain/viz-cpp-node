@@ -278,6 +278,10 @@ optional<signed_block> plugin::api_impl::get_irreversible_block(uint32_t block_n
 DEFINE_API(plugin, set_block_applied_callback) {
     CHECK_ARG_SIZE(1)
 
+    // A subscription answers many times, which only a WebSocket connection can carry. Refused
+    // before anything is registered.
+    FC_ASSERT(!args.session.expired(), "set_block_applied_callback is available over WebSocket only");
+
     // Delegate connection handlers to callback
     msg_pack_transfer transfer(args);
 

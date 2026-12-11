@@ -160,6 +160,8 @@ namespace graphene {
                 impl() {
                 }
 
+                plugin::executor_type executor;
+
                 ~impl() {
                 }
 
@@ -408,7 +410,19 @@ namespace graphene {
                 pimpl->add_api_method(api_name, method_name, api/*, sig*/ );
             }
 
-            void plugin::call(const string &message, response_handler_type response_handler, std::weak_ptr<void> session) {
+            void plugin::set_executor(executor_type executor) {
+                pimpl->executor = std::move(executor);
+            }
+
+            void plugin::post(task_type task) {
+                if (pimpl->executor) {
+                    pimpl->executor(std::move(task));
+                } else {
+                    task();
+                }
+            }
+
+                        void plugin::call(const string &message, response_handler_type response_handler, std::weak_ptr<void> session) {
                 try {
                     fc::variant v = fc::json::from_string(message);
 
