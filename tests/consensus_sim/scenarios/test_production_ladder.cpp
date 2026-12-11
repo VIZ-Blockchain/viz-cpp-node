@@ -215,6 +215,41 @@ void tc_pileup(bool hf18, uint64_t seed) {
 BOOST_AUTO_TEST_CASE(tc_pileup_skips_the_head_with_an_old_tc) { tc_pileup(false, 0x1ADE1u); }
 BOOST_AUTO_TEST_CASE(tc_pileup_skips_the_head_with_an_old_tc_v2) { tc_pileup(true, 0x1ADE2u); }
 
+// #262/#326: head has no undo session under it (a restart leaves it so), and pop_block() cannot
+// revert it. The TC rebuild must then give the slot up and leave everything where it was, however
+// often it is asked: the db and fork_db heads together on X, and X's transaction not queued for
+// re-application once per attempt. tc_pileup above is the same setup with the session in place:
+// there the pop works and the rebuild goes ahead.
+BOOST_AUTO_TEST_CASE(tc_rebuild_gives_the_slot_up_while_head_cannot_be_popped) {
+    fixture f(0x1ADE5u);
+    auto& db = f.a->db();
+    const auto p = produce(*f.a, f.gp, f.keys, f.when);
+    push_quorum_votes(*f.a, f.gp, f.keys, p, quorum_of(db));
+    transfer_to_vesting_operation tv;
+    tv.from = f.gp.initiator_name; tv.to = f.gp.initiator_name;
+    tv.amount = asset(1000, TOKEN_SYMBOL);
+    f.a->push_pending_transaction(sign_ops({tv}, f.gp.initiator_key, *f.a));
+    const auto x = produce(*f.a, f.gp, f.keys, f.when);
+    BOOST_REQUIRE_MESSAGE(x.transactions.size() == 1, "PREMISE: X does not carry the transaction");
+    const auto qc = carried_qc(x);
+    BOOST_REQUIRE_MESSAGE(qc.valid() && qc->block_id == x.previous, "PREMISE: X does not carry QC of its parent");
+    timeout_quorum(f, *f.a, db.round_of(x.timestamp) + 1, qc->round, qc->block_id, false);
+
+    db.commit(db.revision());
+    const auto popped_tx = db._popped_tx.size();
+
+    for (const uint32_t ahead : {10u, 11u, 12u}) {
+        const auto s = plan_at(*f.a, ahead, ms(0));
+        BOOST_CHECK(!s.plan.produce);
+        BOOST_CHECK(s.plan.step == ladder_step::retry);
+        require_no_certificates(s.plan);
+        BOOST_CHECK(db.head_block_id() == x.id());
+        BOOST_REQUIRE(db.get_fork_db().head());
+        BOOST_CHECK(db.get_fork_db().head()->id == x.id());
+        BOOST_CHECK_EQUAL(db._popped_tx.size(), popped_tx);
+    }
+}
+
 // A late-QC head L carries QC of its grandparent P; L's parent A has no QC and never will. After a
 // TC the proposal extends P itself (Jolteon: extend the high QC), so the ladder pops L and A.
 BOOST_AUTO_TEST_CASE(tc_skip_of_a_late_qc_head_rebuilds_on_the_certified_block) {

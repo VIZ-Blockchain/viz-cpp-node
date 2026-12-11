@@ -1,5 +1,6 @@
 #include <graphene/plugins/webserver/webserver_plugin.hpp>
 #include <graphene/plugins/webserver/ip_counter_cache.hpp>
+#include <graphene/plugins/webserver/forwarded_for.hpp>
 
 #include <graphene/plugins/chain/plugin.hpp>
 #include <graphene/plugins/snapshot/plugin.hpp>
@@ -348,29 +349,12 @@ namespace graphene {
                 std::string config_policy;
                 std::unordered_set<std::string> trusted_proxies;
                 std::string client_ip(const websocket_server_type::connection_ptr &con) const {
-                    std::string ip = peer_ip(con);
-                    if (!trusted_proxies.count(ip)) return ip;
-                    const std::string header = con->get_request().get_header("X-Forwarded-For");
-                    if (header.size() > 4096) return ip;
-                    std::vector<std::string> hops;
-                    size_t start = 0;
-                    while (start < header.size()) {
-                        const size_t end = header.find(',', start);
-                        std::string hop = header.substr(start, end == std::string::npos ? end : end - start);
-                        const auto first = hop.find_first_not_of(" \t");
-                        const auto last = hop.find_last_not_of(" \t");
-                        hop = first == std::string::npos ? "" : hop.substr(first, last - first + 1);
-                        hop = normalize_ip(hop);
-                        if (!valid_ip_text(hop)) return ip;
-                        hops.push_back(hop);
-                        if (end == std::string::npos) break;
-                        start = end + 1;
-                    }
-                    // Walk from the authenticated TCP peer towards the client. Never trust
-                    // the leftmost address supplied by an untrusted hop.
-                    for (auto it = hops.rbegin(); it != hops.rend() && trusted_proxies.count(ip); ++it)
-                        ip = *it;
-                    return ip;
+                    return detail::forwarded_client_ip(
+                        peer_ip(con), con->get_request().get_header("X-Forwarded-For"), trusted_proxies,
+                        [](std::string hop) {
+                            hop = normalize_ip(hop);
+                            return valid_ip_text(hop) ? hop : std::string();
+                        });
                 }
                 webserver_limits limits;
                 detail::ip_counter_cache ip_stats;
@@ -1567,6 +1551,11 @@ namespace graphene {
             void webserver_plugin::plugin_startup() {
                 my->api = appbase::app().find_plugin<plugins::json_rpc::plugin>();
                 FC_ASSERT(my->api != nullptr, "Could not find API Register Plugin");
+                // Late answers (a transaction confirmed by a block) run on the request pool, not
+                // inside the chain notification that produced them.
+                my->api->set_executor([impl = my.get()](plugins::json_rpc::plugin::task_type task) {
+                    boost::asio::post(impl->thread_pool_ios, std::move(task));
+                });
 
                 my->chain_plugin = appbase::app().find_plugin<chain::plugin>();
                 my->snap_plugin = appbase::app().find_plugin<snapshot::snapshot_plugin>();
