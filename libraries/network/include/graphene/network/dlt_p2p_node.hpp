@@ -548,6 +548,7 @@ private:
 
     // ── Peer state ───────────────────────────────────────────────
     peer_id                         _next_peer_id = 1;
+    uint64_t                        _connect_attempt_seq = 0;   // numbers every outbound dial
     std::map<peer_id, dlt_peer_state> _peer_states;
     std::set<dlt_known_peer>        _known_peers;
     std::vector<fc::ip::endpoint>   _seed_nodes;
