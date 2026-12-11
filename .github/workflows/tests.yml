@@ -45,6 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/p2p/test_peer_exchange_reply_bounds.py
+          python3 tests/p2p/test_spam_ip_block.py
           python3 tests/chain/test_snapshot_chunk_bounds.py
 
       - name: P2P equal-height competing head regression (offline)

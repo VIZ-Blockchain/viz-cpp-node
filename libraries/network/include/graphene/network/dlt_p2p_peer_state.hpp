@@ -53,6 +53,7 @@ struct dlt_peer_state {
 
     // Anti-spam
     uint32_t                     spam_strikes = 0;
+    uint32_t                     malformed_strikes = 0;     // consecutive strikes for packets that are wrong on any chain
     fc::time_point               last_good_packet_time;
 
     // Ban tracking

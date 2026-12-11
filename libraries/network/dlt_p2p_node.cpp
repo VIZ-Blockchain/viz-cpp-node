@@ -2273,7 +2273,7 @@ void dlt_p2p_node::on_dlt_gap_fill_request(peer_id peer, const dlt_gap_fill_requ
     if (req.block_nums.empty() || req.block_nums.size() > GAP_FILL_MAX_BLOCKS) {
         wlog("Gap fill request from ${ep} has invalid block count (${n})",
              ("ep", it->second.endpoint)("n", req.block_nums.size()));
-        record_packet_result(peer, false);
+        record_packet_result(peer, false, true);
         return;
     }
 
@@ -2643,7 +2643,7 @@ void dlt_p2p_node::process_block_vote(const dlt_block_vote_message& msg, peer_id
     const auto now = fc::time_point::now();
     if (msg.validator.empty() || msg.validator.size() > CHAIN_MAX_ACCOUNT_NAME_LENGTH ||
         msg.block_num == 0 || graphene::protocol::block_header::num_from_id(msg.block_id) != msg.block_num) {
-        if (from != INVALID_PEER_ID) record_packet_result(from, false);
+        if (from != INVALID_PEER_ID) record_packet_result(from, false, true);
         return;
     }
     const auto key = fc::sha256::hash(fc::raw::pack(msg));
@@ -2717,7 +2717,7 @@ void dlt_p2p_node::on_dlt_timeout_vote_v2(peer_id peer, const dlt_timeout_vote_v
 void dlt_p2p_node::process_timeout_vote_v2(const dlt_timeout_vote_v2_message& msg, peer_id from) {
     const auto now = fc::time_point::now();
     if (msg.validator.empty() || msg.validator.size() > CHAIN_MAX_ACCOUNT_NAME_LENGTH) {
-        if (from != INVALID_PEER_ID) record_packet_result(from, false);
+        if (from != INVALID_PEER_ID) record_packet_result(from, false, true);
         return;
     }
     // The v2 struct is a superset of v1, so the dedup key differs from the v1 key of the
@@ -2741,7 +2741,7 @@ void dlt_p2p_node::process_timeout_vote_v2(const dlt_timeout_vote_v2_message& ms
 void dlt_p2p_node::process_timeout_vote(const dlt_timeout_vote_message& msg, peer_id from) {
     const auto now = fc::time_point::now();
     if (msg.validator.empty() || msg.validator.size() > CHAIN_MAX_ACCOUNT_NAME_LENGTH) {
-        if (from != INVALID_PEER_ID) record_packet_result(from, false);
+        if (from != INVALID_PEER_ID) record_packet_result(from, false, true);
         return;
     }
     const auto key = fc::sha256::hash(fc::raw::pack(msg));
@@ -2779,7 +2779,7 @@ void dlt_p2p_node::process_block_qc(const dlt_block_qc_message& incoming, peer_i
     const auto& cert = msg.cert;
     if (cert.block_num == 0 || cert.signatures.empty() ||
         graphene::protocol::block_header::num_from_id(cert.block_id) != cert.block_num) {
-        if (from != INVALID_PEER_ID) record_packet_result(from, false);
+        if (from != INVALID_PEER_ID) record_packet_result(from, false, true);
         return;
     }
     const auto key = fc::sha256::hash(fc::raw::pack(msg));
@@ -3379,6 +3379,9 @@ void dlt_p2p_node::emergency_peer_reset() {
         }
     }
 
+    // An isolated node must not stay cut off by its own blocklist.
+    _blocked_ips.clear();
+
     _sync_stagnation_retries = 0;
     _isolation_detected_time = fc::time_point();  // reset so it can trigger again later
 }
@@ -3801,25 +3804,32 @@ dlt_fork_branch_info dlt_p2p_node::compute_branch_info(const block_id_type& tip)
 
 // ── Anti-spam ────────────────────────────────────────────────────────
 
-bool dlt_p2p_node::record_packet_result(peer_id peer, bool is_good) {
+bool dlt_p2p_node::record_packet_result(peer_id peer, bool is_good, bool malformed) {
     auto it = _peer_states.find(peer);
     if (it == _peer_states.end()) return is_good;
 
     if (is_good) {
         it->second.spam_strikes = 0;
+        it->second.malformed_strikes = 0;
         it->second.last_good_packet_time = fc::time_point::now();
         return true;
     }
 
     it->second.spam_strikes++;
+    it->second.malformed_strikes = malformed ? it->second.malformed_strikes + 1 : 0;
     if (it->second.spam_strikes >= SPAM_STRIKE_THRESHOLD) {
-        soft_ban_peer(peer, "spam strike threshold exceeded");
+        // The soft-ban is a request the peer may ignore by reconnecting. Refuse its IP as well
+        // only when the whole run was malformed packets: the other strikes (dead-fork blocks,
+        // expired transactions, our own validation timeout) happen to honest nodes during a
+        // fork, and those must be able to come back after their emergency peer reset.
+        soft_ban_peer(peer, "spam strike threshold exceeded",
+                      it->second.malformed_strikes >= SPAM_STRIKE_THRESHOLD);
         return false;
     }
     return true;
 }
 
-void dlt_p2p_node::soft_ban_peer(peer_id peer, const std::string& reason) {
+void dlt_p2p_node::soft_ban_peer(peer_id peer, const std::string& reason, bool block_ip) {
     auto it = _peer_states.find(peer);
     if (it == _peer_states.end()) return;
 
@@ -3845,6 +3855,12 @@ void dlt_p2p_node::soft_ban_peer(peer_id peer, const std::string& reason) {
 
     wlog(DLT_LOG_RED "Soft-banning peer ${ep} for ${d}s (reason: ${r})" DLT_LOG_RESET,
          ("ep", it->second.endpoint)("d", BAN_DURATION_SEC)("r", reason));
+
+    // Before the state changes: the NAT check inside counts this peer among the active ones.
+    if (block_ip) {
+        const uint32_t ip = (uint32_t)it->second.endpoint.get_address();
+        if (ip) block_incoming_ip(ip, reason);
+    }
 
     // Notify the peer before disconnecting so they can stop spamming us
     try {

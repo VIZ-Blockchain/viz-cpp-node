@@ -427,8 +427,8 @@ private:
     dlt_fork_branch_info compute_branch_info(const block_id_type& tip) const;
 
     // ── Anti-spam ────────────────────────────────────────────────
-    bool record_packet_result(peer_id peer, bool is_good);
-    void soft_ban_peer(peer_id peer, const std::string& reason = "");
+    bool record_packet_result(peer_id peer, bool is_good, bool malformed = false);
+    void soft_ban_peer(peer_id peer, const std::string& reason = "", bool block_ip = false);
 
     // ── Diagnostics ───────────────────────────────────────────────
     void log_peer_stats();
