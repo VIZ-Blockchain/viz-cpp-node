@@ -222,6 +222,9 @@ inline hf16_block_plan plan_hf16_block(
             try {
                 db.with_strong_write_lock([&]() {
                     db.pop_block();
+                    // No-progress pop (committed/empty undo): head is still the block we meant to
+                    // drop, so building now would put our TC block on top of it. Retry next tick.
+                    FC_ASSERT(db.head_block_id() != skipped, "TC rebuild: pop_block() made no progress");
                     // Late-QC head: also drop its uncertified parent (at most one more).
                     if (rebuild_on && db.head_block_id() != *rebuild_on) db.pop_block();
                     FC_ASSERT(!rebuild_on || db.head_block_id() == *rebuild_on,

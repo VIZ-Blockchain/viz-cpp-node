@@ -125,6 +125,18 @@ def wiring_problems(val_cpp, db_cpp):
             if not re.search(pat, ms):
                 problems.append(f'make_sibling_head {why}')
 
+    # A no-progress pop must leave no trace for the callers whose own guard only reads
+    # head_block_id(): fork_db head back on the db head, nothing appended to _popped_tx.
+    pb = method(_masked(db_cpp), 'void database::pop_block(')
+    if pb is None:
+        problems.append('database::pop_block() is missing')
+    elif not re.search(r'undo\(\);\s*if\s*\(head_block_id\(\)\s*==\s*head_id\)\s*\{[^}]*'
+                       r'_fork_db\.set_head\(fork_head\);\s*return;', _masked(pb)):
+        problems.append('a no-progress pop_block() leaves fork_db on the parent and grows _popped_tx')
+    tc_pop = re.search(r'db\.pop_block\(\);\s*FC_ASSERT\(db\.head_block_id\(\)\s*!=\s*skipped', body)
+    if not tc_pop:
+        problems.append('the TC rebuild builds on a head its pop_block() failed to drop')
+
     if not re.search(r'const\s+auto\s+own\s*=\s*get_block_qc\(new_head->num\);\s*'
                      r'return\s+own\s*&&\s*own->block_id\s*==\s*new_head->id;', _masked(db_cpp)):
         problems.append('a head holding its own QC is still displaced by a sibling carrying a later certificate')
@@ -139,6 +151,8 @@ MUTATIONS = {
     'no-own-qc-guard': ('return own && own->block_id == new_head->id;', 'return false;'),
     'no-restore': ('apply_block(head_item->data, skip_nothing);', ''),
     'no-pop-guard': ('if (head_block_id() == head_item->id) {', 'if (false) {'),
+    'pop-leaves-trace': ('_fork_db.set_head(fork_head);\n                    return;', ''),
+    'tc-pop-unguarded': ('FC_ASSERT(db.head_block_id() != skipped, "TC rebuild: pop_block() made no progress");', ''),
     'converge-no-call': ('db.converge_to_canonical_sibling(); });', '});'),
     'converge-tie-moves': ('if (n <= head_count) continue;', ''),
     'converge-off-certified-head': ('if (own && own->block_id == head_id) return fc::optional<block_id_type>();', ''),
