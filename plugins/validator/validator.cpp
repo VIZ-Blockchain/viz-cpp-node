@@ -504,6 +504,7 @@ namespace graphene {
             // including when logging forwards it by reference in an unoptimised build.
             constexpr uint32_t validator_plugin::impl::EMERGENCY_PEER_LIB_QUORUM;
             constexpr int64_t validator_plugin::impl::EMERGENCY_PEER_LIB_ESCALATION_SEC;
+            constexpr int64_t validator_plugin::impl::EMERGENCY_STARTUP_WITNESS_GRACE_SEC;
 
             void validator_plugin::set_program_options(
                     boost::program_options::options_description &command_line_options,

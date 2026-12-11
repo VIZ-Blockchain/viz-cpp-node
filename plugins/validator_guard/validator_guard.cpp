@@ -1054,8 +1054,11 @@ void validator_guard_plugin::plugin_initialize(
                          ("w", name)("k", sign_priv->get_public_key()));
 
                 } catch (const fc::exception& e) {
-                    elog("validator_guard: failed to parse validator entry '${entry}': ${e}",
-                         ("entry", entry)("e", e.to_detail_string()));
+                    // Neither the entry nor the exception text is logged: both carry the WIFs
+                    // (a JSON parse error quotes its input).
+                    elog("validator_guard: validator-guard-validator entry #${i} is not "
+                         "[\"name\", \"signing_wif\", \"active_wif\"] with two valid WIFs — ignored",
+                         ("i", uint64_t(&entry - &entries[0]) + 1));
                 }
             }
         }

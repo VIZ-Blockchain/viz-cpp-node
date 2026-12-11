@@ -1,5 +1,6 @@
 #include <graphene/plugins/json_rpc/plugin.hpp>
 #include <graphene/plugins/json_rpc/utility.hpp>
+#include <graphene/plugins/json_rpc/batch_runner.hpp>
 
 #include <boost/algorithm/string.hpp>
 
@@ -159,6 +160,8 @@ namespace graphene {
                 impl() {
                 }
 
+                plugin::executor_type executor;
+
                 ~impl() {
                 }
 
@@ -218,7 +221,7 @@ namespace graphene {
                     return ret;
                 }
 
-                void rpc_jsonrpc(const fc::variant_object &request, msg_pack &msg) {
+                void rpc_jsonrpc(const fc::variant_object &request, msg_pack &msg, bool in_batch) {
                     // TODO: id is optional value or not?
                     if (request.contains("id")) {
                         msg.rpc_id(request["id"]);
@@ -246,6 +249,13 @@ namespace graphene {
                             call = process_params(method, request, msg);
                         } catch (const fc::assert_exception &e) {
                             return msg.error(JSON_RPC_PARSE_PARAMS_ERROR, e);
+                        }
+
+                        // Refused before the method runs, so no subscription is ever registered.
+                        if (in_batch && answers_more_than_once(msg.method)) {
+                            return msg.error(JSON_RPC_INVALID_REQUEST,
+                                             msg.method + " answers once per block and cannot be part of a batch; "
+                                             "send it as a single request");
                         }
 
                         try {
@@ -293,11 +303,11 @@ namespace graphene {
                     const fc::variant& data_;
                 };
 
-                void rpc(const fc::variant& data, msg_pack& msg) {
+                void rpc(const fc::variant& data, msg_pack& msg, bool in_batch = false) {
                     dump_rpc_time dump(data);
 
                     try {
-                        rpc_jsonrpc(data.get_object(), msg);
+                        rpc_jsonrpc(data.get_object(), msg, in_batch);
                     } catch (const fc::parse_error_exception& e) {
                         msg.error(JSON_RPC_INVALID_PARAMS, e);
                         dump.error("invalid params");
@@ -317,28 +327,23 @@ namespace graphene {
                 }
 
                 void rpc(vector<fc::variant> messages, response_handler_type response_handler) {
+                    auto batch = std::make_shared<vector<fc::variant>>(std::move(messages));
                     auto responses = std::make_shared<vector<json_rpc_response>>();
 
-                    responses->reserve(messages.size());
+                    responses->reserve(batch->size());
 
-                    std::function<void()> next_handler = [response_handler, responses]{
-                        response_handler(fc::json::to_string(*responses.get()));
-                    };
-
-                    for (auto it = messages.rbegin(); messages.rend() != it; ++it) {
-                        auto v = *it;
-
-                        next_handler = [next_handler, responses, v, this]{
-                            msg_pack msg([next_handler, responses](json_rpc_response &response){
+                    batch_runner::run(batch->size(),
+                        [this, batch, responses](std::size_t index, std::function<void()> done) {
+                            msg_pack msg([responses, done](json_rpc_response &response){
                                 responses->push_back(response);
-                                next_handler();
+                                done();
                             });
 
-                            this->rpc(v, msg);
-                        };
-                    }
-
-                    next_handler();
+                            this->rpc((*batch)[index], msg, true);
+                        },
+                        [response_handler, responses]{
+                            response_handler(fc::json::to_string(*responses.get()));
+                        });
                 }
 
                 void initialize() {
@@ -403,6 +408,18 @@ namespace graphene {
             void plugin::add_api_method(const string &api_name, const string &method_name,
                                         const api_method &api/*, const api_method_signature& sig */) {
                 pimpl->add_api_method(api_name, method_name, api/*, sig*/ );
+            }
+
+            void plugin::set_executor(executor_type executor) {
+                pimpl->executor = std::move(executor);
+            }
+
+            void plugin::post(task_type task) {
+                if (pimpl->executor) {
+                    pimpl->executor(std::move(task));
+                } else {
+                    task();
+                }
             }
 
             void plugin::call(const string &message, response_handler_type response_handler) {

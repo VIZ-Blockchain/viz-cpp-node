@@ -63,6 +63,8 @@ struct dlt_peer_state {
     // peer_exchange_request_count counts requests RECEIVED FROM this peer
     // (used by on_dlt_peer_exchange_request to throttle replies).
     uint32_t                     peer_exchange_request_count = 0;
+    // We asked this peer for addresses and have not seen its reply yet.
+    bool                         peer_exchange_reply_pending = false;
     fc::time_point               peer_exchange_window_start;
     // peer_exchange_sent_count counts requests SENT TO this peer
     // (used by periodic_peer_exchange to avoid spamming a single peer).
