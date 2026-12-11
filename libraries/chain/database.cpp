@@ -3290,6 +3290,13 @@ namespace graphene { namespace chain {
                 const bool was_hf18 = has_hardfork(CHAIN_HARDFORK_18);
                 _fork_db.pop_block();
                 undo();
+                if (head_block_id() == head_id) {
+                    // undo() reverted nothing (committed/empty undo session): leave no trace, so the
+                    // fork_db head stays on the db head and _popped_tx does not grow on every retry.
+                    // The caller's own no-progress guard decides what happens next.
+                    _fork_db.set_head(fork_head);
+                    return;
+                }
                 if (was_hf18 && !has_hardfork(CHAIN_HARDFORK_18)) {
                     std::lock_guard<std::mutex> guard(_block_votes_mutex);
                     _timeout_votes.clear();
