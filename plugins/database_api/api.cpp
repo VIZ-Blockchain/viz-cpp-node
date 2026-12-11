@@ -14,6 +14,7 @@
 #include <boost/algorithm/string.hpp>
 #include <memory>
 #include <graphene/plugins/json_rpc/plugin.hpp>
+#include <graphene/plugins/database_api/block_subscriptions.hpp>
 
 #define GET_REQUIRED_FEES_MAX_RECURSION 4
 
@@ -41,33 +42,6 @@ static bool name_has_prefix(const account_object &acc, const std::string &prefix
 // written by an older binary, which would force a snapshot reload on every node. The cap bounds
 // the walk for pathologically short prefixes; hitting it logs and returns a partial page.
 static constexpr uint32_t MAX_MARKET_PREFIX_SCAN = 100000;
-
-struct block_applied_callback_info {
-    using ptr = std::shared_ptr<block_applied_callback_info>;
-    using cont = std::list<ptr>;
-
-    block_applied_callback callback;
-    boost::signals2::connection connection;
-    cont::iterator it;
-
-    void connect(
-        boost::signals2::signal<void(const signed_block &), graphene::chain::applied_block_timing_combiner> &sig,
-        cont &free_cont,
-        block_applied_callback cb
-    ) {
-        callback = cb;
-
-        connection = sig.connect([this, &free_cont](const signed_block &block) {
-            try {
-                this->callback(fc::variant(block));
-            } catch (...) {
-                free_cont.push_back(*this->it);
-                this->connection.disconnect();
-            }
-        });
-    }
-};
-
 
 struct plugin::api_impl final {
 public:
@@ -146,8 +120,7 @@ public:
         return _db;
     }
 
-    block_applied_callback_info::cont active_block_applied_callback;
-    block_applied_callback_info::cont free_block_applied_callback;
+    block_subscriptions<signed_block> block_applied_subscriptions;
 
     boost::signals2::connection _applied_block_conn;
 
@@ -320,19 +293,13 @@ DEFINE_API(plugin, set_block_applied_callback) {
 }
 
 void plugin::api_impl::set_block_applied_callback(std::function<void(const variant &block_header)> callback) {
-    auto info_ptr = std::make_shared<block_applied_callback_info>();
-
-    active_block_applied_callback.push_back(info_ptr);
-    info_ptr->it = std::prev(active_block_applied_callback.end());
-
-    info_ptr->connect(database().applied_block, free_block_applied_callback, callback);
+    block_applied_subscriptions.add(database().applied_block, [callback](const signed_block &block) {
+        callback(fc::variant(block));
+    });
 }
 
 void plugin::api_impl::clear_block_applied_callback() {
-    for (auto &info: free_block_applied_callback) {
-        active_block_applied_callback.erase(info->it);
-    }
-    free_block_applied_callback.clear();
+    block_applied_subscriptions.clear_retired();
 }
 
 void plugin::clear_block_applied_callback() {
