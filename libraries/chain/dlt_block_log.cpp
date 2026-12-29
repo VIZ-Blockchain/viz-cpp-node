@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <graphene/chain/dlt_block_log.hpp>
 #include <boost/iostreams/device/mapped_file.hpp>
 #include <boost/filesystem.hpp>
@@ -37,6 +38,9 @@ namespace graphene { namespace chain {
             std::size_t _logical_block_size = 0;
             std::size_t _logical_index_size = 0;
             uint64_t _resize_count = 0; // for diagnostics
+            // Bumped on every open()/close(): a chunked rewrite checks it between slices
+            // to notice that the log was reset/reopened under it.
+            uint64_t _epoch = 0;
 
             bool has_block_records() const {
                 auto size = block_mapped_file.size();
@@ -218,6 +222,7 @@ namespace graphene { namespace chain {
             }
 
             void open(const fc::path& file) { try {
+                ++_epoch;
                 block_mapped_file.close();
                 index_mapped_file.close();
                 head.reset();
@@ -370,6 +375,7 @@ namespace graphene { namespace chain {
             } FC_LOG_AND_RETHROW() }
 
             void close() {
+                ++_epoch;
                 block_mapped_file.close();
                 index_mapped_file.close();
                 head.reset();
@@ -458,6 +464,19 @@ namespace graphene { namespace chain {
     }
 
     void dlt_block_log::truncate_before(uint32_t new_start) { try {
+        // Rolling truncation rewrites the whole retained suffix of the log. Doing that in
+        // one pass under the log write lock blocked chainbase push_block for 15 s on the
+        // production node on 29.12.2026 (22.12: 4.7 s) and cost a block slot: the
+        // validator loop could not acquire its READ lock (wait_ms=2000). The rewrite is
+        // therefore done in bounded slices and the log lock is released between slices,
+        // so appends (LIB advance on every block) and reads only ever wait one slice.
+        // The swap (close/rename/reopen) still happens under the lock and is short.
+        //
+        // The copied bytes are the stored blocks themselves: layout is
+        //   [packed block][uint64 pos of this block] ... repeated, and the index is
+        //   [uint64 start_block_num][uint64 pos]... So the suffix is a plain byte copy;
+        // only every trailing 8-byte position field and every index entry is rebased by
+        // the removed prefix length (no unpack/repack of 600k blocks).
         detail::write_lock lock(my->mutex);
 
         if (!my->head.valid() || my->_start_block_num == 0) return;
@@ -466,19 +485,23 @@ namespace graphene { namespace chain {
         if (new_start <= my->_start_block_num) return;  // nothing to truncate
         if (new_start > head_num) return;                // would delete everything
 
+        const uint32_t orig_start = my->_start_block_num;
+        const uint64_t epoch = my->_epoch;
+        const uint64_t base = my->get_block_pos(new_start);
+        FC_ASSERT(base != dlt_block_log::npos);
+
         ilog("DLT block log: truncating, keeping blocks ${s}-${h}",
              ("s", new_start)("h", head_num));
 
-        std::string temp_block_path = my->block_path + ".tmp";
-        std::string temp_index_path = my->index_path + ".tmp";
+        static constexpr uint32_t TRUNCATE_SLICE_BLOCKS = 16384;
+        const std::string temp_block_path = my->block_path + ".tmp";
+        const std::string temp_index_path = my->index_path + ".tmp";
+        bool aborted = false;
 
-        // Build temporary files with only the retained blocks
-        {
+        try {
             boost::filesystem::remove_all(temp_block_path);
             boost::filesystem::remove_all(temp_index_path);
 
-            // The complete suffix is known here. Stream both files sequentially
-            // instead of resizing and remapping them for each appended block.
             std::ofstream blocks, index;
             blocks.exceptions(std::ios::badbit | std::ios::failbit);
             index.exceptions(std::ios::badbit | std::ios::failbit);
@@ -487,23 +510,72 @@ namespace graphene { namespace chain {
 
             const uint64_t first = new_start;
             index.write(reinterpret_cast<const char*>(&first), sizeof(first));
-            uint64_t offset = 0;
-            for (uint64_t n = first; n <= head_num; ++n) {
-                const auto pos = my->get_block_pos(static_cast<uint32_t>(n));
-                FC_ASSERT(pos != dlt_block_log::npos);
-                signed_block block;
-                my->read_block(pos, block);
-                FC_ASSERT(block.block_num() == n);
-                const auto packed = fc::raw::pack(block);
-                blocks.write(packed.data(), packed.size());
-                blocks.write(reinterpret_cast<const char*>(&offset), sizeof(offset));
-                index.write(reinterpret_cast<const char*>(&offset), sizeof(offset));
-                offset += packed.size() + sizeof(offset);
-            }
 
-            // Report deferred write errors before replacing either live file.
+            std::vector<char> buffer;  // write-combining buffer for the data file
+            buffer.reserve(8 * 1024 * 1024);
+            auto flush_buffer = [&]() {
+                if (!buffer.empty()) {
+                    blocks.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                    buffer.clear();
+                }
+            };
+
+            uint32_t next = new_start;
+            while (true) {
+                if (my->_epoch != epoch || !my->head.valid() || my->_start_block_num != orig_start) {
+                    // reset()/close()/open() ran while we were between slices: the source
+                    // and target files are no longer what we started with. Drop the temps.
+                    aborted = true;
+                    break;
+                }
+                const uint32_t cur_head = protocol::block_header::num_from_id(my->head_id);
+                if (next > cur_head) break;  // caught up: the swap below sees no appends
+
+                const uint32_t slice_end = std::min<uint32_t>(
+                    cur_head, next + (TRUNCATE_SLICE_BLOCKS - 1));
+                const char* src = my->block_mapped_file.data();
+                const uint64_t file_size = my->logical_block_size();
+                uint64_t idx_off = detail::INDEX_HEADER_SIZE + sizeof(uint64_t) * (next - orig_start);
+                for (uint32_t n = next; n <= slice_end; ++n, idx_off += sizeof(uint64_t)) {
+                    const uint64_t pos = my->get_uint64(my->index_mapped_file, idx_off);
+                    const uint64_t span_end = (n < cur_head)
+                        ? my->get_uint64(my->index_mapped_file, idx_off + sizeof(uint64_t))
+                        : file_size;
+                    FC_ASSERT(pos >= base, "DLT block log: block ${n} lies before new start",
+                              ("n", n)("pos", pos)("base", base));
+                    FC_ASSERT(span_end > pos + sizeof(uint64_t) && span_end <= file_size,
+                              "DLT block log: bad span for block ${n}",
+                              ("n", n)("pos", pos)("end", span_end)("size", file_size));
+                    const uint64_t keep = span_end - pos - sizeof(uint64_t);
+                    const uint64_t new_pos = pos - base;
+                    buffer.insert(buffer.end(), src + pos, src + pos + keep);
+                    buffer.insert(buffer.end(), reinterpret_cast<const char*>(&new_pos),
+                                  reinterpret_cast<const char*>(&new_pos) + sizeof(new_pos));
+                    index.write(reinterpret_cast<const char*>(&new_pos), sizeof(new_pos));
+                    if (buffer.size() >= 8 * 1024 * 1024)
+                        flush_buffer();
+                }
+                next = slice_end + 1;
+
+                // Let waiting appenders/readers in before the next slice.
+                lock.unlock();
+                std::this_thread::yield();
+                lock.lock();
+            }
+            flush_buffer();
             blocks.close();
             index.close();
+        } catch (...) {
+            boost::filesystem::remove_all(temp_block_path);
+            boost::filesystem::remove_all(temp_index_path);
+            throw;
+        }
+
+        if (aborted) {
+            boost::filesystem::remove_all(temp_block_path);
+            boost::filesystem::remove_all(temp_index_path);
+            wlog("DLT block log: truncation aborted — the log was reset while rewriting; will retry");
+            return;
         }
 
         // Close originals
