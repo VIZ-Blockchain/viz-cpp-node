@@ -1,5 +1,6 @@
 #include <graphene/plugins/webserver/webserver_plugin.hpp>
 #include <graphene/plugins/webserver/ip_counter_cache.hpp>
+#include <graphene/plugins/webserver/connection_limit.hpp>
 #include <graphene/plugins/webserver/forwarded_for.hpp>
 
 #include <graphene/plugins/chain/plugin.hpp>
@@ -456,6 +457,13 @@ namespace graphene {
                     ~http_inflight_hold() { counter.fetch_sub(1, std::memory_order_relaxed); }
                 };
 
+                // Open WebSocket connections per client IP. Each one holds a descriptor for as
+                // long as the client likes and may carry a block subscription, and the request
+                // limits above do not see a connection that sends nothing. 0 disables the cap.
+                uint32_t ws_max_connections_per_ip = 0;
+                detail::connection_limit<connection_hdl> ws_connections;
+                bool admit_ws_connection(websocket_server_type *server, connection_hdl hdl);
+
                 // Called by both HTTP and WS handlers before any work is done. Returns
                 // `allow`, `blacklisted` or `rate_limited`; counters are updated here.
                 admission admit(const std::string &raw_ip);
@@ -479,6 +487,10 @@ namespace graphene {
                             ws_server.set_reuse_addr(true);
 
                             ws_server.set_message_handler(std::bind(&webserver_plugin_impl::handle_ws_message, this, &ws_server, std::placeholders::_1, std::placeholders::_2));
+
+                            ws_server.set_validate_handler(std::bind(&webserver_plugin_impl::admit_ws_connection, this, &ws_server, std::placeholders::_1));
+                            ws_server.set_close_handler([this](connection_hdl hdl) { ws_connections.close(hdl); });
+                            ws_server.set_fail_handler([this](connection_hdl hdl) { ws_connections.close(hdl); });
 
                             if (http_endpoint && http_endpoint == ws_endpoint) {
                                 ws_server.set_http_handler(std::bind(&webserver_plugin_impl::handle_http_message, this, &ws_server, std::placeholders::_1));
@@ -509,6 +521,9 @@ namespace graphene {
                             http_server.set_http_handler([this](connection_hdl hdl) {
                                 this->handle_http_message(&this->http_server, hdl);
                             });
+                            // This listener has no message handler: an upgraded connection could only
+                            // sit here holding a descriptor, outside the per-IP WebSocket cap.
+                            http_server.set_validate_handler([](connection_hdl) { return false; });
 
                             ilog("start listening for http requests");
                             http_server.listen(*http_endpoint);
@@ -585,6 +600,26 @@ namespace graphene {
             }
 
             // ── stats/limits implementation ─────────────────────────────────────────────
+
+            // The WebSocket handshake: called for an upgrade request only, before it is accepted.
+            bool webserver_plugin::webserver_plugin_impl::admit_ws_connection(websocket_server_type *server, connection_hdl hdl) {
+                if (ws_max_connections_per_ip == 0) {
+                    return true;
+                }
+                auto con = server->get_con_from_hdl(hdl);
+                const std::string ip = normalize_ip(client_ip(con));
+                {
+                    std::lock_guard<std::mutex> lock(stats_mutex);
+                    if (whitelist.count(ip)) {
+                        return true;
+                    }
+                }
+                if (ws_connections.open(hdl, ip, ws_max_connections_per_ip)) {
+                    return true;
+                }
+                con->set_status(websocketpp::http::status_code::too_many_requests);
+                return false;
+            }
 
             admission webserver_plugin::webserver_plugin_impl::admit(const std::string &raw_ip) {
                 const std::string ip = normalize_ip(raw_ip);
@@ -1359,6 +1394,8 @@ namespace graphene {
                         "Number of threads used to handle queries. Default: 256.")
                     ("webserver-max-inflight", boost::program_options::value<uint64_t>()->default_value(1024),
                         "Maximum number of HTTP requests being answered at once. Each one holds its socket until the response is sent, so this cap is what stops a client flood from exhausting the node's file descriptors: requests above it are shed with 503. 0 disables the cap. Default: 1024.")
+                    ("webserver-ws-max-connections-per-ip", boost::program_options::value<uint32_t>()->default_value(0),
+                        "Maximum number of open WebSocket connections per client IP; further handshakes are refused with 429. Whitelisted IPs are exempt. Behind a reverse proxy set webserver-trusted-proxy, or every client counts as the proxy's IP. 0 disables the cap. Default: 0.")
                     ("webserver-cache-enabled", boost::program_options::value<bool>()->default_value(true),
                         "Enable caching of JSON-RPC responses. Cache is cleared on each new block. Default: true.")
                     ("webserver-cache-size", boost::program_options::value<size_t>()->default_value(10000),
@@ -1412,6 +1449,8 @@ namespace graphene {
 
                 my->http_inflight_max = options.at("webserver-max-inflight").as<uint64_t>();
                 ilog("webserver max inflight requests: ${n} (0 = unlimited)", ("n", my->http_inflight_max));
+                my->ws_max_connections_per_ip = options.at("webserver-ws-max-connections-per-ip").as<uint32_t>();
+                ilog("webserver max WebSocket connections per IP: ${n} (0 = unlimited)", ("n", my->ws_max_connections_per_ip));
 
                 // Read cache configuration
                 my->cache_enabled = options.at("webserver-cache-enabled").as<bool>();
