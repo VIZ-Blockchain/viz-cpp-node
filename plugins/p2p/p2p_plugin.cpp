@@ -863,7 +863,9 @@ void p2p_plugin::trigger_resync() {
 }
 
 uint32_t p2p_plugin::get_connections_count() const {
-    return my->node ? my->node->get_connection_count() : 0;
+    // Called from the validator loop and validator_guard; the peer map belongs to the p2p
+    // thread, so they read the count it publishes instead of walking the map or waiting.
+    return my->node ? my->node->get_published_connection_count() : 0;
 }
 
 uint32_t p2p_plugin::get_connections_count_sync() const {

@@ -1899,6 +1899,10 @@ namespace graphene { namespace chain {
             _defer_block_notifications = false;
             flush_pending_block_notifications();
 
+            // Write lock released — run the deferred DLT rolling truncation here, never inside
+            // the lock (15 s rewrite under the lock cost a block slot on 29.12.2026).
+            run_pending_dlt_block_log_truncation();
+
             //fc::time_point end_time = fc::time_point::now();
             //fc::microseconds dt = end_time - begin_time;
             //if( ( new_block.block_num() % 10000 ) == 0 )
@@ -6343,6 +6347,12 @@ namespace graphene { namespace chain {
 
                 _apply_block(next_block, skip);
 
+                // Standalone apply_block (replay / tests): no push_block wrapper will pump the
+                // deferred DLT truncation, so do it here. In push_block the flag is true and
+                // the pump runs after its write lock is released.
+                if (!_defer_block_notifications)
+                    run_pending_dlt_block_log_truncation();
+
                 //fc::time_point end_time = fc::time_point::now();
                 //fc::microseconds dt = end_time - begin_time;
                 if (_flush_blocks != 0) {
@@ -7196,11 +7206,10 @@ namespace graphene { namespace chain {
                                         }
                                     }
 
-                                    // Rolling truncation: when size exceeds 2x limit, trim to 1x
-                                    if (_dlt_block_log.num_blocks() > _dlt_block_log_max_blocks * 2) {
-                                        _dlt_block_log.truncate_before(
-                                            _dlt_block_log.head_block_num() - _dlt_block_log_max_blocks + 1);
-                                    }
+                                    // Rolling truncation: when size exceeds 2x limit, trim to 1x.
+                                    // Only records the request — the rewrite runs after the
+                                    // chainbase write lock is released (see run_pending_...).
+                                    schedule_dlt_block_log_truncation();
                                 }
 
                                 //modify dpo after block log commit
@@ -7408,10 +7417,8 @@ namespace graphene { namespace chain {
                                         }
                                     }
 
-                                    if (_dlt_block_log.num_blocks() > _dlt_block_log_max_blocks * 2) {
-                                        _dlt_block_log.truncate_before(
-                                            _dlt_block_log.head_block_num() - _dlt_block_log_max_blocks + 1);
-                                    }
+                                    // Deferred: the rewrite runs once the chainbase write lock is released.
+                                    schedule_dlt_block_log_truncation();
                                 }
 
                                 //modify dpo after block log commit
@@ -9114,6 +9121,34 @@ namespace graphene { namespace chain {
             } FC_CAPTURE_AND_RETHROW()
         }
 
+        void database::schedule_dlt_block_log_truncation() {
+            if (_dlt_block_log_max_blocks == 0) return;
+            if (_dlt_block_log.num_blocks() <= _dlt_block_log_max_blocks * 2) return;
+            _dlt_truncate_pending_start.store(
+                _dlt_block_log.head_block_num() - _dlt_block_log_max_blocks + 1,
+                std::memory_order_release);
+        }
+
+        void database::run_pending_dlt_block_log_truncation() {
+            const uint32_t new_start = _dlt_truncate_pending_start.exchange(0, std::memory_order_acq_rel);
+            if (new_start == 0) return;
+            try {
+                _dlt_block_log.truncate_before(new_start);
+            } catch (const fc::exception &e) {
+                wlog("DLT block log: deferred truncation failed: ${e}", ("e", e.to_detail_string()));
+            } catch (const std::exception &e) {
+                wlog("DLT block log: deferred truncation failed: ${e}", ("e", e.what()));
+            }
+            // Still over the threshold (aborted because the log changed under the rewrite, or
+            // the attempt failed): ask for another pass on the next block.
+            if (_dlt_block_log_max_blocks > 0 &&
+                _dlt_block_log.num_blocks() > _dlt_block_log_max_blocks * 2) {
+                _dlt_truncate_pending_start.store(
+                    _dlt_block_log.head_block_num() - _dlt_block_log_max_blocks + 1,
+                    std::memory_order_release);
+            }
+        }
+
         void database::update_last_irreversible_block(uint32_t skip) {
             try {
                 const dynamic_global_property_object &dpo = get_dynamic_global_properties();
@@ -9314,10 +9349,8 @@ namespace graphene { namespace chain {
                         }
                     }
 
-                    if (_dlt_block_log.num_blocks() > _dlt_block_log_max_blocks * 2) {
-                        _dlt_block_log.truncate_before(
-                            _dlt_block_log.head_block_num() - _dlt_block_log_max_blocks + 1);
-                    }
+                    // Deferred: the rewrite runs once the chainbase write lock is released.
+                    schedule_dlt_block_log_truncation();
                 }
 
                 //modify dpo after block log commit
