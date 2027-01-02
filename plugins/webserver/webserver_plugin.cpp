@@ -1047,7 +1047,7 @@ namespace graphene {
                                 api->call(body, [con](const std::string &data){
                                     auto ec = con->send(data);
                                     if (ec) throw websocketpp::exception(ec);
-                                });
+                                }, con);
                                 return;
                             }
 
@@ -1083,7 +1083,7 @@ namespace graphene {
                                 if (cacheable) {
                                     cache_response(request_hash, data, current_block_num);
                                 }
-                            });
+                            }, con);
                         } else {
                             con->send("error: string payload expected");
                         }

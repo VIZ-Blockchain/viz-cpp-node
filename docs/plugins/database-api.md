@@ -71,7 +71,7 @@ Same as `get_block` but only returns the block if it has reached LIB.
 
 Register a WebSocket callback to be notified on every applied block. The callback receives the block header as a JSON variant.
 
-**WebSocket only.** Unsubscribe with `cancel_all_subscriptions`.
+**WebSocket only.** A request over HTTP gets an error and registers nothing. A connection holds one block subscription: a second call on the same connection gets an error and the first keeps working. The subscription ends when the connection closes.
 
 ---
 

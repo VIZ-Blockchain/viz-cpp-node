@@ -49,6 +49,9 @@ namespace graphene {
                 std::string plugin;
                 std::string method;
                 fc::optional<std::vector<fc::variant>> args;
+                // The connection the request came over, when the transport keeps one (WebSocket).
+                // Empty otherwise. Like the fields above it stays with the original msg_pack.
+                std::weak_ptr<void> session;
 
                 msg_pack();
 

@@ -54,7 +54,7 @@ public:
     // Subscriptions
     void set_subscribe_callback(std::function<void(const variant &)> cb, bool clear_filter);
     void set_pending_transaction_callback(std::function<void(const variant &)> cb);
-    void set_block_applied_callback(block_applied_callback cb);
+    void set_block_applied_callback(block_applied_callback cb, std::weak_ptr<void> owner);
     void clear_block_applied_callback();
     void cancel_all_subscriptions();
 
@@ -278,13 +278,17 @@ optional<signed_block> plugin::api_impl::get_irreversible_block(uint32_t block_n
 DEFINE_API(plugin, set_block_applied_callback) {
     CHECK_ARG_SIZE(1)
 
+    // A subscription answers many times, which only a WebSocket connection can carry. Refused
+    // before anything is registered.
+    FC_ASSERT(!args.session.expired(), "set_block_applied_callback is available over WebSocket only");
+
     // Delegate connection handlers to callback
     msg_pack_transfer transfer(args);
 
     my->database().with_weak_read_lock([&]{
         my->set_block_applied_callback([msg = transfer.msg()](const fc::variant & block_header) {
             msg->unsafe_result(fc::variant(block_header));
-        });
+        }, args.session);
     });
 
     transfer.complete();
@@ -292,10 +296,11 @@ DEFINE_API(plugin, set_block_applied_callback) {
     return {};
 }
 
-void plugin::api_impl::set_block_applied_callback(std::function<void(const variant &block_header)> callback) {
-    block_applied_subscriptions.add(database().applied_block, [callback](const signed_block &block) {
+void plugin::api_impl::set_block_applied_callback(std::function<void(const variant &block_header)> callback, std::weak_ptr<void> owner) {
+    const bool added = block_applied_subscriptions.add(database().applied_block, [callback](const signed_block &block) {
         callback(fc::variant(block));
-    });
+    }, std::move(owner));
+    FC_ASSERT(added, "This connection already has a block subscription");
 }
 
 void plugin::api_impl::clear_block_applied_callback() {
