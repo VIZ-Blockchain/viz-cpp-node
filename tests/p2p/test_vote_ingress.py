@@ -89,7 +89,7 @@ struct controlled_delegate {
     bool accept_timeout_vote(const dlt_timeout_vote_message&) { return accept(); }
     bool accept_timeout_vote_v2(const dlt_timeout_vote_v2_message&) { return accept(); }
 };
-struct peer_state { uint32_t spam_strikes = 0; fc::time_point last_good_packet_time; };
+struct peer_state { uint32_t spam_strikes = 0, malformed_strikes = 0; fc::time_point last_good_packet_time; };
 struct dlt_p2p_node {
 MEMBERS
 THRESHOLD
@@ -104,8 +104,8 @@ THRESHOLD
         during_gossip = nullptr;
         if (callback) callback();
     }
-    void soft_ban_peer(peer_id, const std::string&) { ++bans; }
-    bool record_packet_result(peer_id, bool);
+    void soft_ban_peer(peer_id, const std::string&, bool = false) { ++bans; }
+    RECORD_DECL
     void process_block_vote(const dlt_block_vote_message&, peer_id);
     void process_timeout_vote(const dlt_timeout_vote_message&, peer_id);
     void process_timeout_vote_v2(const dlt_timeout_vote_v2_message&, peer_id);
@@ -261,7 +261,9 @@ def main():
     threshold = re.search(r'    static constexpr uint32_t\s+SPAM_STRIKE_THRESHOLD = \d+;', hpp).group()
     include = '' if args.baseline else '#include <graphene/network/dlt_vote_cache.hpp>\nusing graphene::network::dlt_vote_cache;'
     v2_methods = '\n'.join(baseline_stubs if args.baseline else (method(cpp, sig) for sig in v2_signatures))
-    code = FIXTURE.replace('CACHE_INCLUDE', include).replace('MEMBERS', members).replace('\nTHRESHOLD\n', '\n' + threshold + '\n')
+    # Taken from the header: the baseline has no `malformed` argument.
+    record_decl = re.search(r'bool record_packet_result\([^;]*\);', hpp).group()
+    code = FIXTURE.replace('CACHE_INCLUDE', include).replace('RECORD_DECL', record_decl).replace('MEMBERS', members).replace('\nTHRESHOLD\n', '\n' + threshold + '\n')
     # METHODS_V2 first: 'METHODS' is its prefix and would otherwise eat it.
     code = code.replace('METHODS_V2', v2_methods).replace('METHODS', '\n'.join(method(cpp, sig) for sig in signatures))
     with tempfile.TemporaryDirectory(prefix='viz-vote-', dir=os.environ.get('TMPDIR')) as tmp:
