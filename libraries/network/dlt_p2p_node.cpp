@@ -232,6 +232,7 @@ void dlt_p2p_node::start() {
                     fc::usleep(fc::seconds(5));
                     if (!_running) break;
                     periodic_task();
+                    publish_connection_count();   // catches transitions made off the read loops
                     consecutive_errors = 0;
                 } catch (const fc::exception& e) {
                     note_error(e.to_detail_string());
@@ -410,20 +411,48 @@ void dlt_p2p_node::connect_to_peer(const fc::ip::endpoint& ep) {
     state.node_id = saved_node_id;
     state.lifecycle_state = DLT_PEER_LIFECYCLE_CONNECTING;
     state.state_entered_time = fc::time_point::now();
+    const uint64_t attempt = ++_connect_attempt_seq;
+    state.connect_attempt = attempt;
 
     // Run the TCP connect asynchronously in a fiber so an unreachable
     // seed node doesn't block the periodic task or startup.
     if (_thread) {
-        _thread->async([this, pid, ep]() {
-            // Re-lookup state — the map may have rehashed since we started.
-            auto it = _peer_states.find(pid);
-            if (it == _peer_states.end()) return;
-            auto& state = it->second;
+        _thread->async([this, pid, ep, attempt]() {
+            // connect_to yields for as long as the dial takes. Meanwhile the entry may be
+            // erased, or time out of CONNECTING (5 s) and be reused under the same pid by a
+            // later attempt: only the attempt that is still current may touch it.
+            auto current_state = [this, pid, attempt]() -> dlt_peer_state* {
+                auto it = _peer_states.find(pid);
+                if (it == _peer_states.end() || it->second.connect_attempt != attempt
+                    || it->second.lifecycle_state != DLT_PEER_LIFECYCLE_CONNECTING) return nullptr;
+                return &it->second;
+            };
+
+            // Once the socket is registered the entry is HANDSHAKING, and the attempt owns it
+            // while it is still the current attempt and _connections holds this socket: a
+            // disconnect takes the socket out, a later attempt replaces both.
+            auto sock = std::make_shared<fc::tcp_socket>();
+            bool registered = false;
+            auto owns_socket = [this, pid, attempt, &sock]() -> dlt_peer_state* {
+                auto it = _peer_states.find(pid);
+                auto conn = _connections.find(pid);
+                if (it == _peer_states.end() || it->second.connect_attempt != attempt
+                    || conn == _connections.end() || conn->second != sock) return nullptr;
+                return &it->second;
+            };
 
             try {
-                auto sock = std::make_shared<fc::tcp_socket>();
                 sock->connect_to(ep);
+                auto* current = current_state();
+                if (!current) {
+                    dlog(DLT_LOG_DGRAY "Connect to ${ep} finished after its attempt was superseded; dropped" DLT_LOG_RESET,
+                         ("ep", ep));
+                    sock->close();
+                    return;
+                }
+                auto& state = *current;
                 _connections[pid] = sock;
+                registered = true;
 
                 state.lifecycle_state = DLT_PEER_LIFECYCLE_HANDSHAKING;
                 state.state_entered_time = fc::time_point::now();
@@ -431,6 +460,14 @@ void dlt_p2p_node::connect_to_peer(const fc::ip::endpoint& ep) {
 
                 // Send hello
                 send_message(pid, message(build_hello_message()));
+                // The send yields. A failed send has already disconnected the peer, and the
+                // entry may belong to a later attempt by now: start_read_loop() looks the
+                // socket up by peer id, so it must still be ours.
+                if (!owns_socket()) {
+                    dlog(DLT_LOG_DGRAY "Connect to ${ep} lost its entry while sending hello; no read loop" DLT_LOG_RESET,
+                         ("ep", ep));
+                    return;
+                }
                 dlog(DLT_LOG_GREEN "Connected to peer ${ep}, sent DLT hello" DLT_LOG_RESET, ("ep", ep));
 
                 // Start read loop as a fiber on the p2p thread
@@ -459,6 +496,16 @@ void dlt_p2p_node::connect_to_peer(const fc::ip::endpoint& ep) {
                     dlog(DLT_LOG_DGRAY "Connect to ${ep} failed: ${w}" DLT_LOG_RESET, ("ep", ep)("w", e.what()));
                 else
                     wlog("Failed to connect to ${ep}: ${e}", ("ep", ep)("e", e.to_detail_string()));
+                // Before the socket is registered the attempt is checked by CONNECTING; after
+                // (the hello failed) by the socket, which is then taken out again. No read
+                // fiber exists yet, so this does not yield inside the catch.
+                auto* current = registered ? owns_socket() : current_state();
+                if (!current) return;   // a later attempt owns the entry now
+                if (registered) {
+                    try { sock->close(); } catch (...) {}
+                    _connections.erase(pid);
+                }
+                auto& state = *current;
                 state.lifecycle_state = DLT_PEER_LIFECYCLE_DISCONNECTED;
                 state.disconnected_since = fc::time_point::now();
                 state.next_reconnect_attempt = fc::time_point::now() + fc::seconds(30);
@@ -529,6 +576,7 @@ void dlt_p2p_node::handle_disconnect(peer_id peer, const std::string& reason, bo
              ("ep", state.endpoint)("reason", reason));
         _peer_states.erase(it);
         refresh_peer_lib_cache();  // a removed peer's LIB must stop counting
+        publish_connection_count();
         return;
     }
 
@@ -536,6 +584,7 @@ void dlt_p2p_node::handle_disconnect(peer_id peer, const std::string& reason, bo
     state.disconnected_since = fc::time_point::now();
     state.expected_next_block = 0;
     refresh_peer_lib_cache();      // a disconnected peer's LIB must stop counting
+    publish_connection_count();
 
     // Double backoff, cap at max (skip for non-DLT peers sending garbage)
     if (!skip_backoff_increase) {
@@ -4920,6 +4969,7 @@ void dlt_p2p_node::start_read_loop(peer_id peer) {
                 // left the TCP read cursor at an unknown offset —
                 // no recovery possible, disconnect immediately.
                 bool msg_ok = on_message(peer, msg);
+                publish_connection_count();   // hello, sync and ban change the count here
                 if (!msg_ok || !_running) {
                     disconnect_reason = "deserialization error";
                     break;
