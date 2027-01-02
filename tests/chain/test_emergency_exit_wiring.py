@@ -367,7 +367,7 @@ MUTATIONS = {
     ],
     'chain-version-does-not-advertise-hf17': _set_pre_hf17_version,
     'num-hardforks-not-bumped': [
-        ('#define CHAIN_NUM_HARDFORKS 18', '#define CHAIN_NUM_HARDFORKS 16'),
+        ('#define CHAIN_NUM_HARDFORKS 19', '#define CHAIN_NUM_HARDFORKS 16'),
     ],
     'hardfork-time-not-registered': [
         ('_hardfork_times[CHAIN_HARDFORK_17] = fc::time_point_sec(CHAIN_HARDFORK_17_TIME);', ''),

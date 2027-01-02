@@ -182,3 +182,4 @@ See also: [Fair-DPOS](./fair-dpos.md), [Emergency Consensus](./emergency-consens
 | 16 | 4.2.0 | QC/TC, 1-second slot, DAO ceiling and no-contest fee freeze; [activation details](./hf16.md) |
 | 17 | 4.3.0 | Emergency exit: threshold = quorum of the schedule size measured on entry (floored at half the maximum), decided before the hybrid override |
 | 18 | 4.4.0 | Timeout votes name the block whose QC they claim: a certificate is built only from votes on one block and is usable only next to that block's parent QC |
+| 19 | 4.5.0 | buy_account auction bid requires the bidder to be able to pay: the auction bid path is closed until the fork (HF19), from the fork a bid needs balance + its own returned bid >= offer; activation 2027-01-12 00:00 UTC |

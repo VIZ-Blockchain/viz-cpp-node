@@ -131,6 +131,12 @@ inline u256 to256(const fc::uint128_t &t) {
             _hardfork_times[CHAIN_HARDFORK_18] = fc::time_point_sec(CHAIN_HARDFORK_18_TIME);
             _hardfork_versions[CHAIN_HARDFORK_18] = CHAIN_HARDFORK_18_VERSION;
 
+            // HF19 (buy_account auction bid requires the bidder to pay) — same rule: unconditional in
+            // both configs, gated by the time in 19.hf plus validator quorum. No migration and no
+            // schema bump: the fix is a condition in buy_account_evaluator, no state is added.
+            _hardfork_times[CHAIN_HARDFORK_19] = fc::time_point_sec(CHAIN_HARDFORK_19_TIME);
+            _hardfork_versions[CHAIN_HARDFORK_19] = CHAIN_HARDFORK_19_VERSION;
+
             const auto &hardforks = get_hardfork_property_object();
             FC_ASSERT(
                 hardforks.last_hardfork <= CHAIN_NUM_HARDFORKS,
@@ -1123,6 +1129,12 @@ inline u256 to256(const fc::uint128_t &t) {
                             scale(w.median_props);
                         });
                     }
+                    break;
+                case CHAIN_HARDFORK_19:
+                    // HF19 (buy_account auction bid requires the bidder to pay): no chain migration —
+                    // the fix is a condition in buy_account_evaluator (the auction branch is closed
+                    // before this fork and requires a payable bid from it), no state is added or
+                    // converted, CHAIN_SCHEMA_VERSION stays 16.
                     break;
                 default:
                     break;
