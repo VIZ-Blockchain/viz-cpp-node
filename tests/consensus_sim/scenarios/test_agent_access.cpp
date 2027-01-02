@@ -24,6 +24,7 @@
 #include <graphene/chain/key_history_objects.hpp>
 #include <graphene/chain/validator_objects.hpp>
 #include <graphene/protocol/agent_operations.hpp>
+#include <graphene/protocol/block_vote.hpp>
 #include <graphene/protocol/chain_operations.hpp>
 #include <graphene/protocol/config.hpp>
 #include <fc/crypto/sha256.hpp>
@@ -44,8 +45,27 @@ fc::ecc::private_key key_for(const genesis_params& gp, const account_name_type& 
     return (v == gp.initiator_name) ? gp.initiator_key : gp.genesis_witness_key;
 }
 
+// The harness has no p2p: after HF16 every scheduled validator votes for head directly (same helper
+// as test_hf16_boundary.cpp). Before HF16 has_hardfork() is false and this costs nothing. The HF19
+// cases below run on a genuinely activated HF16+ chain (set_hardfork(19, true)), so their blocks
+// need the parent QC like real ones.
+void vote_for_head(simulated_node& n, const genesis_params& gp) {
+    auto& db = n.db();
+    if (!db.has_hardfork(CHAIN_HARDFORK_16) || db.head_block_num() == 0 || db.get_block_qc(db.head_block_num()))
+        return;
+    const auto head = db.fetch_block_by_id(db.head_block_id());
+    const uint32_t round = db.round_of(head->timestamp);
+    const auto digest = graphene::protocol::block_vote_digest(db.get_chain_id(), head->block_num(), head->id(), round);
+    const auto& wso = db.get_validator_schedule_object();
+    for (int i = 0; i < wso.num_scheduled_validators; i += CHAIN_BLOCK_VALIDATOR_REPEAT) {
+        const auto v = wso.current_shuffled_validators[i];
+        db.push_block_vote(head->block_num(), head->id(), round, v, key_for(gp, v).sign_compact(digest));
+    }
+}
+
 void produce(simulated_node& n, const genesis_params& gp, fc::time_point_sec& when) {
-    when += fc::seconds(CHAIN_BLOCK_INTERVAL);
+    vote_for_head(n, gp);
+    when += fc::seconds(n.db().block_interval());
     const auto v = next_validator(n);
     n.produce_block(v, key_for(gp, v), when);
 }
@@ -204,13 +224,21 @@ struct agent_fixture {
     fc::ecc::private_key agent_key = derive_key("agent-key");
     uint32_t hf15_block = 0;   // head height at which the HF15 marker was pushed (see replay_into)
 
-    agent_fixture(uint64_t seed, const char* label, bool hf15 = true)
+    // hf19: the HF19 cases need the fork ACTUALLY applied. set_hardfork(19, true) applies 15..19 in
+    // order (round anchor, scaled props, cleared pools); a marker push would claim HF16 without its
+    // anchor and ask for a parent QC nobody can form. With hf19 the HF15 marker is not used.
+    agent_fixture(uint64_t seed, const char* label, bool hf15 = true, bool hf19 = false)
             : gp(make_genesis_params(seed, 1)), clk(sim_start()), node(label, gp, clk),
               when(clk.now() - fc::seconds(CHAIN_BLOCK_INTERVAL)) {
         bring_to_hf14(node, gp, when);
         BOOST_REQUIRE_MESSAGE(node.db().has_hardfork(CHAIN_HARDFORK_14),
                               "harness could not reach HF14 (needs BUILD_TESTNET)");
-        if (hf15) { enable_hf15(node); hf15_block = node.head_block_num(); }
+        if (hf19) {
+            node.db().set_hardfork(CHAIN_HARDFORK_19, true);
+            BOOST_REQUIRE_MESSAGE(node.db().has_hardfork(CHAIN_HARDFORK_19), "HF19 did not activate");
+            BOOST_REQUIRE_MESSAGE(node.db().has_hardfork(CHAIN_HARDFORK_15), "HF19 must include HF15");
+            hf15_block = node.head_block_num();
+        } else if (hf15) { enable_hf15(node); hf15_block = node.head_block_num(); }
         create_account(node, gp, when, principal, principal_key, 100000);
         vest(node, gp, when, principal, principal_key, 50000);
     }
@@ -565,14 +593,95 @@ BOOST_AUTO_TEST_CASE(agent_access_direct_sale_wipes) {
     BOOST_CHECK_MESSAGE(!has_row(f.node, f.principal, f.bot), "sold account kept its agent");
 }
 
+BOOST_AUTO_TEST_CASE(agent_access_auction_bid_closed_before_hf19) {
+    agent_fixture f(0xAA9E30, "aa-auction-pre-hf19");
+    f.issue({"transfer"});
+    put_on_sale(f);
+    BOOST_REQUIRE(!f.node.db().has_hardfork(CHAIN_HARDFORK_19));
+    buy_account_operation bo;
+    bo.buyer = f.gp.initiator_name;
+    bo.account = f.principal;
+    bo.account_offer_price = asset(10000, TOKEN_SYMBOL);
+    bo.account_authorities_key = derive_key("buyer-key").get_public_key();
+    bo.tokens_to_shares = f.node.db().get_validator_schedule_object().median_props.account_creation_fee;
+    expect_rejected(f.node, sign_ops({bo}, f.gp.initiator_key, f.node),
+                    "auction bid accepted before HF19 — the auction branch must be closed until the balance fix");
+    BOOST_CHECK(f.node.db().get_account(f.principal).current_bidder == account_name_type());
+    // The rejected push above leaves an open pending-tx session, and generate_block throws that
+    // session away (it rebuilds it from head state). Produce one empty block first so the direct
+    // account edit below lands in committed head state, not in a session that would discard it.
+    produce(f.node, f.gp, f.when);
+    // Direct sale (after the window) is not gated by HF19: the same operation still goes through.
+    f.node.db().modify(f.node.db().get_account(f.principal), [&](account_object& a) {
+        a.account_on_sale_start_time = f.node.head_block_time() - fc::seconds(1);
+    });
+    f.node.push_pending_transaction(sign_ops({bo}, f.gp.initiator_key, f.node, 1));
+    produce(f.node, f.gp, f.when);
+    BOOST_CHECK_MESSAGE(sold_to_buyer(f), "direct sale should still work before HF19 (it always had the balance check)");
+}
+
+BOOST_AUTO_TEST_CASE(agent_access_auction_bid_requires_balance_after_hf19) {
+    agent_fixture f(0xAA9E31, "aa-auction-hf19-balance", true, true);
+    BOOST_REQUIRE(f.node.db().has_hardfork(CHAIN_HARDFORK_19));
+    const account_name_type poor = "poorbidder";
+    const auto poor_key = derive_key("poor-bidder-key");
+    create_account(f.node, f.gp, f.when, poor, poor_key, 12000);
+    vest(f.node, f.gp, f.when, poor, poor_key, 10000);   // 2 VIZ liquid left: enough to sign, not to pay 10
+    put_on_sale(f);
+    buy_account_operation bo;
+    bo.buyer = poor;
+    bo.account = f.principal;
+    bo.account_offer_price = asset(10000, TOKEN_SYMBOL);
+    bo.account_authorities_key = derive_key("buyer-key").get_public_key();
+    bo.tokens_to_shares = f.node.db().get_validator_schedule_object().median_props.account_creation_fee;
+    expect_rejected(f.node, sign_ops({bo}, poor_key, f.node), "auction bid accepted without the money (HF19)");
+    BOOST_CHECK(f.node.db().get_account(f.principal).current_bidder == account_name_type());
+    BOOST_CHECK_EQUAL(f.node.db().get_account(poor).balance.amount.value, 2000);
+}
+
+BOOST_AUTO_TEST_CASE(agent_access_auction_bid_counts_own_returned_bid) {
+    agent_fixture f(0xAA9E32, "aa-auction-hf19-refund", true, true);
+    BOOST_REQUIRE(f.node.db().has_hardfork(CHAIN_HARDFORK_19));
+    const account_name_type bidder = "refundbidder";
+    const auto bidder_key = derive_key("refund-bidder-key");
+    create_account(f.node, f.gp, f.when, bidder, bidder_key, 22000);
+    vest(f.node, f.gp, f.when, bidder, bidder_key, 10000);   // 12 VIZ liquid
+    put_on_sale(f);
+    buy_account_operation bo;
+    bo.buyer = bidder;
+    bo.account = f.principal;
+    bo.account_offer_price = asset(10000, TOKEN_SYMBOL);
+    bo.account_authorities_key = derive_key("buyer-key").get_public_key();
+    bo.tokens_to_shares = f.node.db().get_validator_schedule_object().median_props.account_creation_fee;
+    f.node.push_pending_transaction(sign_ops({bo}, bidder_key, f.node));
+    produce(f.node, f.gp, f.when);
+    BOOST_REQUIRE(f.node.db().get_account(f.principal).current_bidder == bidder);
+    BOOST_CHECK_EQUAL(f.node.db().get_account(bidder).balance.amount.value, 2000);
+    BOOST_CHECK_EQUAL(f.node.db().get_account(bidder).reserved_balance.amount.value, 10000);
+    // A higher bid by the same buyer: balance alone (2 VIZ) does not cover 11 VIZ, but the old bid is
+    // returned to balance before the new one is taken, so 12 VIZ available is enough (HF19 rule).
+    buy_account_operation bo2 = bo;
+    bo2.account_offer_price = asset(11000, TOKEN_SYMBOL);
+    f.node.push_pending_transaction(sign_ops({bo2}, bidder_key, f.node, 1));
+    produce(f.node, f.gp, f.when);
+    BOOST_CHECK_EQUAL(f.node.db().get_account(f.principal).current_bid.amount.value, 11000);
+    BOOST_CHECK_EQUAL(f.node.db().get_account(bidder).balance.amount.value, 1000);
+    BOOST_CHECK_EQUAL(f.node.db().get_account(bidder).reserved_balance.amount.value, 11000);
+}
+
 BOOST_AUTO_TEST_CASE(agent_access_auction_close_wipes) {
-    agent_fixture f(0xAA9E20, "aa-wipe-auction");
+    // HF19 active: the auction branch requires a payable bid (the buyer here is the genesis initiator).
+    agent_fixture f(0xAA9E20, "aa-wipe-auction", true, true);
+    BOOST_REQUIRE(f.node.db().has_hardfork(CHAIN_HARDFORK_19));
     f.issue({"transfer"});
     put_on_sale(f);
     buy(f);   // inside the window: a bid
     BOOST_REQUIRE_MESSAGE(!sold_to_buyer(f), "expected a bid, got an immediate sale");
+    BOOST_CHECK_MESSAGE(!sold_to_buyer(f) && f.node.db().get_account(f.principal).current_bidder == f.gp.initiator_name,
+                        "expected a bid from the initiator");
     BOOST_CHECK_MESSAGE(has_row(f.node, f.principal, f.bot), "a mere bid already wiped the agent");
-    for (int i = 0; i < 400 && !sold_to_buyer(f); ++i) produce(f.node, f.gp, f.when);
+    // HF16+ blocks are 1 s: the 10-minute window needs ~600 blocks, not 400.
+    for (int i = 0; i < 800 && !sold_to_buyer(f); ++i) produce(f.node, f.gp, f.when);
     BOOST_REQUIRE_MESSAGE(sold_to_buyer(f), "auction did not close — the wipe check would be vacuous");
     BOOST_CHECK_MESSAGE(!has_row(f.node, f.principal, f.bot), "account sold at auction kept its agent");
 }
@@ -1112,12 +1221,15 @@ BOOST_AUTO_TEST_CASE(key_history_direct_sale_records_all_roles) {
 }
 
 BOOST_AUTO_TEST_CASE(key_history_auction_close_records_all_roles) {
-    agent_fixture f(0xAB0007, "kh-auction");
+    // HF19 active: the auction bid requires the balance check (before HF19 the auction path is closed).
+    agent_fixture f(0xAB0007, "kh-auction", true, true);
+    BOOST_REQUIRE(f.node.db().has_hardfork(CHAIN_HARDFORK_19));
     put_on_sale(f);
     buy(f);
     BOOST_REQUIRE(!sold_to_buyer(f));
     BOOST_CHECK(history(f.node, f.principal).empty());
-    for (int i = 0; i < 400 && !sold_to_buyer(f); ++i) produce(f.node, f.gp, f.when);
+    // HF16+ blocks are 1 s: the 10-minute window needs ~600 blocks, not 400.
+    for (int i = 0; i < 800 && !sold_to_buyer(f); ++i) produce(f.node, f.gp, f.when);
     BOOST_REQUIRE(sold_to_buyer(f));
     for (uint8_t role : {key_role_master, key_role_active, key_role_regular, key_role_memo})
         BOOST_CHECK_EQUAL(rows_of(f.node, f.principal, role), 1u);

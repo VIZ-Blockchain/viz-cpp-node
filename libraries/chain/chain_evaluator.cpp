@@ -2152,6 +2152,13 @@ namespace graphene { namespace chain {
 
                         if(account.account_on_sale_start_time > _db.head_block_time()){//not >=, only > for bid
                             //auction mode
+                            // HF19 (VIZ 4.5.0): the auction bid path used to take any bid >= min_step without
+                            // asking whether the bidder can pay it, and at auction close left the bidder with a
+                            // negative balance while the seller was paid in full (found 2027-01-02; see 19.hf).
+                            // Until the fork activates the auction path is closed: the operation fails, so the
+                            // exploit does not execute. From HF19 the bid requires a payable offer (below).
+                            FC_ASSERT(_db.has_hardfork(CHAIN_HARDFORK_19),
+                                "Account auction bids are disabled until hardfork 19 (buy_account balance check).");
                             asset min_step=asset((account.account_offer_price.amount.value * CHAIN_ACCOUNT_AUCTION_MIN_STEP ) / CHAIN_100_PERCENT, TOKEN_SYMBOL);
                             if(account.last_bid.amount.value != 0){
                                 min_step.amount.value=std::max(min_step.amount.value, account.current_bid.amount.value - account.last_bid.amount.value);
@@ -2160,6 +2167,20 @@ namespace graphene { namespace chain {
                                 min_step=account.account_offer_price;//minimal bid is offered price, if no bids before
                             }
                             if(op.account_offer_price >= (account.current_bid + min_step) ){
+                                // HF19: the bidder must be able to pay the offer. If the buyer is already the
+                                // current bidder, the old bid is returned to balance by the same evaluator
+                                // before the new one is taken (see the modify below), so count that refund as
+                                // available. The direct-sale branch has had this check since HF11; the auction
+                                // branch never did.
+                                {
+                                    asset available = buyer.balance;
+                                    if(account.current_bidder == op.buyer){
+                                        available += account.current_bid;
+                                    }
+                                    FC_ASSERT(available >= op.account_offer_price,
+                                        "Inssufficient balance for account auction bid: required ${a}, ${b} available.",
+                                        ("a", op.account_offer_price)("b", available));
+                                }
                                 //remove old bid
                                 _db.modify(account, [&](account_object &a) {
                                     if(a.current_bidder != ""){//if was bidder

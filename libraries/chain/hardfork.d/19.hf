@@ -1,0 +1,38 @@
+// HF19 / VIZ 4.5.0: an auction bid in buy_account must be payable by the bidder.
+//
+// Before this fork the auction branch of buy_account (account_on_sale_start_time > head_block_time())
+// accepted any bid >= min_step WITHOUT checking that the bidder has the money: it did
+// `nab.reserved_balance += op.account_offer_price; nab.balance -= op.account_offer_price;`
+// unconditionally. account_on_auction_expiration then paid the seller the full current_bid out of
+// the bidder's reserved_balance and left the bidder's balance negative. One person holding two
+// accounts turns the negative balance on a throwaway account into spendable VIZ. Found
+// 2027-01-02 by mail, confirmed in code: the direct-sale branch has had
+// `FC_ASSERT(buyer.balance >= account.account_offer_price + op.tokens_to_shares)` since HF11,
+// the auction branch (introduced in 62b150c6, 2023-08-04) never had such a check; nor did
+// adjust_balance or asset::operator-= look at the sign, and validate_invariants compares sums
+// only (the buyer's minus is offset by the seller's plus).
+//
+// Two halves, one fork:
+//  1. Until HF19 activates the auction branch of buy_account is CLOSED: the operation fails
+//     (FC_ASSERT(_db.has_hardfork(CHAIN_HARDFORK_19))) — an open auction can no longer be bid on
+//     by a node carrying this binary, so the exploit does not execute.
+//  2. From HF19 a bid is accepted only when the bidder can pay op.account_offer_price. If the
+//     buyer is already the current bidder, the old bid is returned to balance by the same
+//     evaluator before the new one is taken, so that refund counts as available:
+//     buyer.balance + (current_bidder == buyer ? current_bid : 0) >= op.account_offer_price.
+//     Direct sale (after the auction window) is unchanged: it always had the balance check.
+//
+// Side effect noticed next to the fix (not changed here): the auction branch also does not charge
+// op.tokens_to_shares and does not create vesting (the direct branch does both). Validate() still
+// requires tokens_to_shares >= account_creation_fee. Leave for a separate decision.
+//
+// Consensus: rejecting blocks old nodes accept is exactly why this is a fork. Activation:
+// 2027-01-12 00:00:00 UTC plus the production 17/21 version-vote quorum (owner decision
+// 2027-01-02: «делай приемку на 12 января. Народ на праздниках, чтобы успели update nodes»).
+// No state migration and no schema change: CHAIN_SCHEMA_VERSION stays 16, a nodes upgrade does
+// not need a replay or a snapshot import.
+#ifndef CHAIN_HARDFORK_19
+#define CHAIN_HARDFORK_19 19
+#define CHAIN_HARDFORK_19_TIME 1799712000      // 2027-01-12 00:00:00 UTC
+#define CHAIN_HARDFORK_19_VERSION hardfork_version( version(4, 5, 0) )
+#endif

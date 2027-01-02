@@ -53,7 +53,8 @@ CHAINBASE_SET_INDEX_TYPE( graphene::chain::hardfork_property_object, graphene::c
 
 #define CHAIN_STARTUP_HARDFORKS 0
 // HF15 (the PM audit fixes), HF16 (BFT finality, 1 s slots, DAO cap and fee freeze), HF17 (how
-// emergency consensus ends) and HF18 (timeout votes name the certified block) are registered in
+// emergency consensus ends), HF18 (timeout votes name the certified block) and HF19 (buy_account
+// auction bid requires the bidder to pay) are registered in
 // BOTH configs —
 // production included, because the shelter testnet runs the production config (config_testnet.hpp
 // would change CHAIN_ID/CHAIN_NAME and drop the validator quorum to 1) and could not activate a
@@ -61,4 +62,4 @@ CHAINBASE_SET_INDEX_TYPE( graphene::chain::hardfork_property_object, graphene::c
 // validator quorum, not the build flavour.
 // Keep this in sync with the highest .hf file and with CHAIN_VERSION: database_hardfork.cpp
 // asserts CHAIN_HARDFORK_VERSION == _hardfork_versions[CHAIN_NUM_HARDFORKS].
-#define CHAIN_NUM_HARDFORKS 18
+#define CHAIN_NUM_HARDFORKS 19
