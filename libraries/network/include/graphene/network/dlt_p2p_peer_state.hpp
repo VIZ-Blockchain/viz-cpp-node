@@ -26,6 +26,7 @@ struct dlt_peer_state {
     dlt_peer_lifecycle_state     lifecycle_state = DLT_PEER_LIFECYCLE_DISCONNECTED;
     fc::time_point               state_entered_time;       // when we entered current lifecycle state
     fc::time_point               connected_since;          // when connection was established
+    uint64_t                     connect_attempt = 0;      // the outbound dial that owns this entry
 
     // Peer's chain state (from hello, fork_status, or block relay)
     // IMPORTANT: These values are NOT real-time. They are snapshots from the
