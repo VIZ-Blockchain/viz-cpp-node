@@ -607,6 +607,10 @@ BOOST_AUTO_TEST_CASE(agent_access_auction_bid_closed_before_hf19) {
     expect_rejected(f.node, sign_ops({bo}, f.gp.initiator_key, f.node),
                     "auction bid accepted before HF19 — the auction branch must be closed until the balance fix");
     BOOST_CHECK(f.node.db().get_account(f.principal).current_bidder == account_name_type());
+    // The rejected push above leaves an open pending-tx session, and generate_block throws that
+    // session away (it rebuilds it from head state). Produce one empty block first so the direct
+    // account edit below lands in committed head state, not in a session that would discard it.
+    produce(f.node, f.gp, f.when);
     // Direct sale (after the window) is not gated by HF19: the same operation still goes through.
     f.node.db().modify(f.node.db().get_account(f.principal), [&](account_object& a) {
         a.account_on_sale_start_time = f.node.head_block_time() - fc::seconds(1);
@@ -1217,12 +1221,15 @@ BOOST_AUTO_TEST_CASE(key_history_direct_sale_records_all_roles) {
 }
 
 BOOST_AUTO_TEST_CASE(key_history_auction_close_records_all_roles) {
-    agent_fixture f(0xAB0007, "kh-auction");
+    // HF19 active: the auction bid requires the balance check (before HF19 the auction path is closed).
+    agent_fixture f(0xAB0007, "kh-auction", true, true);
+    BOOST_REQUIRE(f.node.db().has_hardfork(CHAIN_HARDFORK_19));
     put_on_sale(f);
     buy(f);
     BOOST_REQUIRE(!sold_to_buyer(f));
     BOOST_CHECK(history(f.node, f.principal).empty());
-    for (int i = 0; i < 400 && !sold_to_buyer(f); ++i) produce(f.node, f.gp, f.when);
+    // HF16+ blocks are 1 s: the 10-minute window needs ~600 blocks, not 400.
+    for (int i = 0; i < 800 && !sold_to_buyer(f); ++i) produce(f.node, f.gp, f.when);
     BOOST_REQUIRE(sold_to_buyer(f));
     for (uint8_t role : {key_role_master, key_role_active, key_role_regular, key_role_memo})
         BOOST_CHECK_EQUAL(rows_of(f.node, f.principal, role), 1u);
