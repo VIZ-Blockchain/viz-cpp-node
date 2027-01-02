@@ -339,3 +339,83 @@ BOOST_AUTO_TEST_CASE(pm_lmsr_partial_withdraw_curve_drain_and_stale_row_gate) {
         }
     }
 }
+
+// GHSA-fmwm-m9xw-8rh8: a queued commit-reveal LMSR bid whose price search steps past the exp_q
+// domain (|x| > 130) threw LMSR_OVERFLOW out of section 6, which runs inside _apply_block with
+// no rollback — one bid halted block application on every node at the epoch boundary. The
+// executor must reject the bid (slippage refund, status=2) and keep producing blocks.
+BOOST_AUTO_TEST_CASE(pm_batch_lmsr_overflow_bid_refunded_not_halt) {
+    auto gp = make_genesis_params(0xB001, 1);
+    virtual_clock clk(sim_start());
+    simulated_node n("pm-lmsr-overflow", gp, clk);
+    fc::time_point_sec when = clk.now() - fc::seconds(CHAIN_BLOCK_INTERVAL);
+    hf14(n, gp, when); oracle(n, gp, when);
+    set_pm_audit_fix(n, true);
+    const auto& mp = n.db().get_validator_schedule_object().median_props;
+    BOOST_REQUIRE(mp.pm_commit_reveal_enabled);
+    const int64_t unit = mp.pm_min_liquidity.amount.value;
+
+    pm_create_market_operation cm;
+    cm.creator = gp.initiator_name; cm.oracle = gp.initiator_name;
+    cm.market_type = 1; cm.outcomes = {"A", "B", "C"}; cm.url = "criteria";
+    cm.liquidity = asset(share_type(unit), TOKEN_SYMBOL);
+    cm.lmsr_b = lmsr::lmsr_b_from_liquidity(unit, 3);
+    cm.betting_expiration = n.head_block_time() + fc::seconds(3600);
+    cm.result_expiration = n.head_block_time() + fc::seconds(7200);
+    // Multi markets must keep allow_instant_bet=true (pm_operations.cpp validate); allow_batch
+    // rides alongside it and is what opens the status=5 -> section 6 path.
+    cm.allow_batch = true; cm.allow_instant_bet = true;
+    apply(n, gp, when, cm, gp.initiator_key);
+    const pm_market_id_type mid(0);
+    const int64_t b = n.db().get<pm_market_object>(mid).lmsr_b.value;
+    BOOST_REQUIRE_GT(b, 0);
+
+    // tokens_for_amount binary-searches [0, 10*amount], first midpoint 5*amount. With q all zero,
+    // a midpoint of 150*b puts every losing outcome at d = -150 (inside (-200,-130]) -> exp_q
+    // assert -> throw. amount = 30*b makes the first midpoint exactly 150*b.
+    const int64_t amount = b * 30;
+    BOOST_REQUIRE_GE(amount, mp.pm_min_batch_bet.amount.value);
+    const int64_t balance0 = n.db().get_account(gp.initiator_name).balance.amount.value;
+
+    const int8_t side = -1;
+    const int16_t outcome = 0;
+    const int64_t min_tokens = 0;
+    const std::string salt = "lmsr-overflow";
+    fc::sha256::encoder enc;
+    const int64_t mid_raw = mid._id;
+    enc.write((const char*)&mid_raw, sizeof(mid_raw));
+    const auto account = gp.initiator_name;
+    enc.write((const char*)&account.data, sizeof(account.data));
+    enc.write((const char*)&side, sizeof(side));
+    enc.write((const char*)&outcome, sizeof(outcome));
+    enc.write((const char*)&amount, sizeof(amount));
+    enc.write((const char*)&min_tokens, sizeof(min_tokens));
+    enc.write(salt.data(), (uint32_t)salt.size());
+    pm_commit_bet_operation commit;
+    commit.account = account; commit.market_id = 0;
+    commit.commitment = enc.result();
+    commit.escrow_amount = asset(share_type(amount), TOKEN_SYMBOL);
+    commit.no_reveal_fee_percent = mp.pm_commit_no_reveal_penalty_percent;
+    apply(n, gp, when, commit, gp.initiator_key);
+    BOOST_REQUIRE_EQUAL(n.db().get_account(account).balance.amount.value, balance0 - amount);
+
+    pm_reveal_bet_operation reveal;
+    reveal.account = account; reveal.commit_id = 0;
+    reveal.side = side; reveal.outcome_index = outcome;
+    reveal.amount = asset(share_type(amount), TOKEN_SYMBOL);
+    reveal.min_tokens = share_type(0); reveal.salt = salt;
+    apply(n, gp, when, reveal, gp.initiator_key);
+    const pm_bet_id_type bid(0);
+    BOOST_REQUIRE_EQUAL(n.db().get<pm_bet_object>(bid).status, 5);
+
+    // Cross the next epoch boundary (% pm_batch_epoch_blocks == 0): pre-fix this produce_block
+    // threw LMSR_OVERFLOW; with the fix the block applies, the bid is refunded as slippage.
+    const uint32_t start = n.db().head_block_num();
+    for (uint32_t i = 0; i < 80; ++i) produce(n, gp, when);
+
+    BOOST_CHECK_GT(n.db().head_block_num(), start + (uint32_t)mp.pm_batch_epoch_blocks);
+    BOOST_CHECK_EQUAL(n.db().get<pm_bet_object>(bid).status, 2);           // slippage refund
+    BOOST_CHECK_EQUAL(n.db().get_account(account).balance.amount.value, balance0);
+    for (const auto& out : n.db().get_index<pm_outcome_index>().indices())
+        if (out.market == mid) BOOST_CHECK_EQUAL(out.q.value, 0);
+}

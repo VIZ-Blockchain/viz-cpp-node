@@ -1983,8 +1983,19 @@ void database::process_pm_markets() {
                     }
                 } else { // LMSR
                     if ((size_t)bet.outcome_index < q_vec.size()) {
-                        int64_t t = lmsr::lmsr_tokens_for_amount(
-                            q_vec, mkt.lmsr_b.value, (int)bet.outcome_index, bet.amount.value);
+                        int64_t t = 0;
+                        try {
+                            t = lmsr::lmsr_tokens_for_amount(
+                                q_vec, mkt.lmsr_b.value, (int)bet.outcome_index, bet.amount.value);
+                        } catch (const fc::exception&) {
+                            // An unpriceable bid (e.g. LMSR_OVERFLOW when the binary search steps
+                            // past the exp_q domain on an adversarial q/b ratio) must reject THIS
+                            // bid, not abort block application: section 6 runs inside _apply_block
+                            // with no per-op rollback, so an escaping exception halts the chain
+                            // (GHSA-fmwm-m9xw-8rh8). t=0 falls into the slippage-refund branch
+                            // below, exactly like a bid that cannot cover min_tokens.
+                            t = 0;
+                        }
                         if (t > 0) {
                             tokens = share_type(t);
                             q_vec[(size_t)bet.outcome_index] += t; // update in-memory
