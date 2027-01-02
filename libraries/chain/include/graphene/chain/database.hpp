@@ -119,6 +119,17 @@ namespace graphene { namespace chain {
             // > 0 = keep a rolling window of this many blocks in the separate dlt_block_log.
             uint32_t _dlt_block_log_max_blocks = 0;
 
+            // Rolling DLT block-log truncation must never run inside the chainbase write
+            // lock. On 29.12.2026 a 15 s truncate_before() on the production node held the
+            // write lock, the validator loop could not take its READ lock (wait_ms=2000)
+            // and one slot was lost. The locked paths only record the request here; the
+            // rewrite itself runs once the lock is released (push_block / apply_block),
+            // and dlt_block_log::truncate_before copies in bounded slices that release the
+            // log mutex between them, so appends/reads wait at most one slice.
+            std::atomic<uint32_t> _dlt_truncate_pending_start{0};
+            void schedule_dlt_block_log_truncation();
+            void run_pending_dlt_block_log_truncation();
+
             // Suppress repeated "block not in fork_db" warnings after snapshot import.
             // Set to true after logging once; resets when the gap is filled.
             bool _dlt_gap_logged = false;

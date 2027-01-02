@@ -339,6 +339,7 @@ if(BUILD_CONSENSUS_TESTS)
     add_subdirectory(tests/webserver)
     add_subdirectory(tests/network_broadcast_api)
     add_subdirectory(tests/json_rpc)
+    add_subdirectory(tests/database_api)
 endif()
 
 if(ENABLE_INSTALLER)
