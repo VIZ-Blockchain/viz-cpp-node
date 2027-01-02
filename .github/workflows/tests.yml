@@ -51,6 +51,9 @@ jobs:
       - name: P2P equal-height competing head regression (offline)
         run: python3 tests/p2p/test_equal_height_hello.py
 
+      - name: P2P connect attempt ownership (offline)
+        run: python3 tests/p2p/test_connect_attempt.py
+
       # Every field in FC_REFLECT travels to the snapshot file, but the importer is written
       # by hand; a field added to a struct and forgotten there is dropped silently on
       # restore. Runs first because it takes a second and needs no submodules.
@@ -65,6 +68,7 @@ jobs:
           set -euo pipefail
           python3 tests/p2p/test_slot_interval.py
           python3 tests/p2p/test_vote_ingress.py
+          python3 tests/p2p/test_published_connection_count.py
           python3 tests/p2p/test_hello_atomic_state.py
           python3 tests/p2p/test_peer_lib_cache_snapshot.py
           python3 tests/p2p/test_periodic_status_broadcast.py
